@@ -11,6 +11,8 @@ import batchRouter from "./modules/batch/batch.route.js";
 import orderRouter from "./modules/order/order.route.js";
 import operatorRouter from "./modules/order/operator.route.js";
 import adminRouter from "./modules/admin/admin.route.js";
+import paymentRouter from "./modules/payment/payment.route.js";
+import aiRouter from "./modules/ai/ai.route.js";
 import { notFound } from "./middlewares/notFound.js";
 import { errorHandler } from "./middlewares/errorHandler.js";
 
@@ -59,6 +61,7 @@ app.all("/api/auth/*splat", (req, res, next) => {
 });
 
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
 app.get("/", (req, res) => {
   res.status(200).json({
@@ -86,6 +89,9 @@ app.use("/api/batches", batchRouter);
 app.use("/api/orders", orderRouter);
 app.use("/api/operator", operatorRouter);
 app.use("/api/admin", adminRouter);
+app.use("/api/payment", paymentRouter);
+app.use("/api/payments", paymentRouter);
+app.use("/api/ai", aiRouter);
 
 app.use(notFound);
 app.use(errorHandler);

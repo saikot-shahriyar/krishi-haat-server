@@ -3,8 +3,18 @@ import { sendResponse } from "../../utils/sendResponse.js";
 import { createOrder, getMyOrders, getOperatorOrders, getOrdersForBatch } from "./order.service.js";
 
 export const createOrderController = asyncHandler(async (req, res) => {
-  const order = await createOrder(req.user, req.body);
-  return sendResponse(res, { statusCode: 201, message: "Order created successfully.", data: { order } });
+  const result = await createOrder(req.user, req.body);
+  return sendResponse(res, {
+    statusCode: 201,
+    message: "Order created and payment initialized successfully.",
+    data: {
+      order: result.order,
+      tranId: result.order?.tranId,
+      gatewayUrl: result.payment?.gatewayUrl,
+      GatewayPageURL: result.payment?.gatewayUrl,
+      sessionKey: result.payment?.sessionKey,
+    },
+  });
 });
 
 export const getMyOrdersController = asyncHandler(async (req, res) => {

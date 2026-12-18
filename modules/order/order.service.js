@@ -3,6 +3,7 @@ import { Order } from "./order.model.js";
 import { Batch } from "../batch/batch.model.js";
 import { AppError } from "../../utils/AppError.js";
 import { validateObjectId } from "../../utils/validation.js";
+import { initiateSslPaymentForOrder } from "../payment/payment.service.js";
 
 function generateTranId() {
   return `KH-${Date.now()}-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
@@ -88,7 +89,11 @@ export async function createOrder(authUser, payload) {
     }
   }
 
-  return order;
+  // Initialize SSLCommerz payment for the newly created pending order.
+  // If gateway initialization fails, the pending unpaid order remains for retry via /api/payment/init.
+  const payment = await initiateSslPaymentForOrder(order, authUser);
+
+  return { order, payment };
 }
 
 function buildStatusFilter(query, allowed) {
