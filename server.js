@@ -6,6 +6,11 @@ import { toNodeHandler } from "better-auth/node";
 import { connectDB } from "./config/db.js";
 import { getAuth, initAuth } from "./config/auth.js";
 import userRouter from "./modules/user/user.route.js";
+import cropRouter from "./modules/crop/crop.route.js";
+import batchRouter from "./modules/batch/batch.route.js";
+import orderRouter from "./modules/order/order.route.js";
+import operatorRouter from "./modules/order/operator.route.js";
+import adminRouter from "./modules/admin/admin.route.js";
 import { notFound } from "./middlewares/notFound.js";
 import { errorHandler } from "./middlewares/errorHandler.js";
 
@@ -76,6 +81,11 @@ app.get("/health", (req, res) => {
 });
 
 app.use("/api/users", userRouter);
+app.use("/api/crops", cropRouter);
+app.use("/api/batches", batchRouter);
+app.use("/api/orders", orderRouter);
+app.use("/api/operator", operatorRouter);
+app.use("/api/admin", adminRouter);
 
 app.use(notFound);
 app.use(errorHandler);
