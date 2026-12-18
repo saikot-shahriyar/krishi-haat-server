@@ -5,6 +5,9 @@ import mongoose from "mongoose";
 import { toNodeHandler } from "better-auth/node";
 import { connectDB } from "./config/db.js";
 import { getAuth, initAuth } from "./config/auth.js";
+import userRouter from "./modules/user/user.route.js";
+import { notFound } from "./middlewares/notFound.js";
+import { errorHandler } from "./middlewares/errorHandler.js";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -72,24 +75,10 @@ app.get("/health", (req, res) => {
   });
 });
 
-app.use((req, res) => {
-  res.status(404).json({
-    success: false,
-    message: "Route not found.",
-  });
-});
+app.use("/api/users", userRouter);
 
-app.use((err, req, res, next) => {
-  if (res.headersSent) return next(err);
-
-  const status = err?.statusCode || err?.status || 500;
-  const isCorsError = err?.message === "CORS origin not allowed.";
-
-  res.status(isCorsError ? 403 : status).json({
-    success: false,
-    message: isCorsError ? "Forbidden: origin not allowed." : "Internal server error.",
-  });
-});
+app.use(notFound);
+app.use(errorHandler);
 
 async function startServer() {
   await connectDB();

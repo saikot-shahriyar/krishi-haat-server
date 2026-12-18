@@ -80,11 +80,12 @@ export function initAuth() {
     user: {
       modelName: "users",
       additionalFields: {
+        // Public registration may select only user/operator; hook enforces whitelist.
         role: {
-          type: ["user", "operator", "admin"],
+          type: "string",
           required: false,
           defaultValue: "user",
-          input: false,
+          input: true,
         },
         phone: {
           type: "string",
@@ -119,7 +120,9 @@ export function initAuth() {
         create: {
           before: async (user, ctx) => {
             const body = ctx?.body ?? {};
-            const role = pickAllowedRole(body.role);
+            // Public registration may only select user/operator; admin/invalid -> user.
+            const requestedRole = body.role ?? user?.role;
+            const role = pickAllowedRole(requestedRole);
 
             // Public registration must never create admins or verified operators.
             const data = {
