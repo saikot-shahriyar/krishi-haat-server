@@ -1,7 +1,10 @@
 import dns from "node:dns";
 import mongoose from "mongoose";
 
-dns.setServers(["8.8.8.8", "8.8.4.4"]);
+// Use Google Public DNS for MongoDB Atlas SRV/TXT lookups. Some local/ISP DNS
+// resolvers (e.g. filtered family DNS) can refuse Atlas SRV queries, which
+// causes mongoose connect to fail before any DB connection is made.
+dns.setServers(["8.8.8.8"]);
 
 const DB_NAME = "krishi-haat-db";
 

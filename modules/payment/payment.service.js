@@ -137,7 +137,13 @@ export async function initiateSslPaymentForOrder(order, buyer) {
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: payload.toString(),
     });
-  } catch {
+  } catch (error) {
+    // Safe diagnostic only: no credentials, payload, or personal data.
+    console.error("[sslcommerz:init] connection failed", {
+      httpStatus: null,
+      errorCategory: error?.name || "ConnectionError",
+      message: typeof error?.message === "string" ? error.message : "Connection failed",
+    });
     throw new AppError(502, "Failed to connect to payment gateway.");
   }
 
@@ -219,39 +225,103 @@ async function findOrderByTranIdOrThrow(tranId) {
   return order;
 }
 
-async function ensurePaymentRecord({ order, tranId, valId, amount, currency, status, cardType }) {
-  const existing = await Payment.findOne({ tranId, status });
-  if (existing) {
-    if (valId && !existing.valId) {
-      existing.valId = valId;
-      if (cardType && !existing.cardType) existing.cardType = cardType;
-      await existing.save();
-    }
-    return { payment: existing, created: false };
-  }
+function isTransactionUnsupportedError(err) {
+  const msg = String(err?.message || "");
+  return (
+    err?.code === 20 ||
+    /Transaction numbers are only allowed on a replica set member or mongos/i.test(msg) ||
+    /Transaction support is not available/i.test(msg)
+  );
+}
 
-  try {
-    const payment = await Payment.create({
+function isDuplicateKeyError(err) {
+  return err?.code === 11000;
+}
+
+async function ensurePaymentRecord({ order, tranId, valId, amount, currency, status, cardType, session = null }) {
+  // Atomic upsert prevents duplicate payment rows during concurrent callbacks.
+  // Unique DB index on { tranId, status } is the final guard.
+  const filter = { tranId, status };
+  const update = {
+    $setOnInsert: {
       orderId: order._id,
       batchId: order.batchId,
       tranId,
-      valId: valId || undefined,
       amount: toAmount(amount ?? order.totalAmount),
       currency: currency || "BDT",
       status,
-      cardType: cardType || undefined,
       buyerEmail: order.buyerEmail,
       operatorEmail: order.operatorEmail,
       cropName: order.cropName,
-    });
-    return { payment, created: true };
+      createdAt: new Date(),
+    },
+  };
+
+  const set = {};
+  if (valId) set.valId = valId;
+  if (cardType) set.cardType = cardType;
+  if (Object.keys(set).length > 0) update.$set = set;
+
+  const options = {
+    upsert: true,
+    new: true,
+    setDefaultsOnInsert: true,
+  };
+  if (session) options.session = session;
+
+  try {
+    const payment = await Payment.findOneAndUpdate(filter, update, options);
+    return { payment, created: false };
   } catch (error) {
-    if (error?.code === 11000) {
-      const payment = await Payment.findOne({ tranId, status });
-      if (payment) return { payment, created: false };
+    if (isDuplicateKeyError(error)) {
+      const existing = await Payment.findOne(filter, null, session ? { session } : {});
+      if (existing) {
+        const patch = {};
+        if (valId && !existing.valId) patch.valId = valId;
+        if (cardType && !existing.cardType) patch.cardType = cardType;
+        if (Object.keys(patch).length > 0) {
+          await Payment.updateOne({ _id: existing._id }, { $set: patch }, session ? { session } : {});
+          Object.assign(existing, patch);
+        }
+        return { payment: existing, created: false };
+      }
     }
     throw error;
   }
+}
+
+async function runInTransaction(work) {
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await work(session);
+    });
+    return result;
+  } catch (err) {
+    // Do NOT fall back to unsafe sequential updates: partial stock/order/payment
+    // writes could leave the system inconsistent.
+    if (isTransactionUnsupportedError(err)) {
+      throw new AppError(
+        503,
+        "Payment processing is temporarily unavailable because the database does not support transactions. No order was confirmed and no stock was deducted."
+      );
+    }
+    throw err;
+  } finally {
+    await session.endSession();
+  }
+}
+
+function isConfirmableOrder(order) {
+  // pending/unpaid is the normal case.
+  // failed/unpaid is also accepted so a prior fail/cancel callback cannot block
+  // a later genuinely validated success callback (we never trust callback POST data alone).
+  return (
+    order &&
+    ((order.status === "pending" && order.paymentStatus === "unpaid") ||
+      (order.status === "failed" && order.paymentStatus === "unpaid"))
+  );
 }
 
 export async function handlePaymentSuccess(payloadBody) {
@@ -286,9 +356,10 @@ export async function handlePaymentSuccess(payloadBody) {
         }),
       };
     }
+    // Ambiguous state: no VALID record found. Continue to validation; do not trust callback data.
   }
 
-  if (order.status !== "pending" || order.paymentStatus !== "unpaid") {
+  if (!isConfirmableOrder(order)) {
     return {
       alreadyProcessed: true,
       order,
@@ -300,6 +371,7 @@ export async function handlePaymentSuccess(payloadBody) {
     };
   }
 
+  // Never trust callback POST data alone: validate with SSLCommerz first.
   const validation = await validateWithSslCommerz(payload.valId, order.tranId, order.totalAmount);
   if (!validation.valid) {
     await ensurePaymentRecord({
@@ -311,8 +383,10 @@ export async function handlePaymentSuccess(payloadBody) {
       status: "FAILED",
       cardType: payload.cardType || validation.data?.card_type,
     });
+
+    // Mark as failed only when still in a payable state (pending/failed + unpaid).
     await Order.updateOne(
-      { _id: order._id, status: "pending", paymentStatus: "unpaid" },
+      { _id: order._id, status: { $in: ["pending", "failed"] }, paymentStatus: "unpaid" },
       { $set: { status: "failed", paymentStatus: "unpaid" } }
     );
     const failedOrder = await Order.findById(order._id);
@@ -335,95 +409,165 @@ export async function handlePaymentSuccess(payloadBody) {
   const currency = validated.currency || "BDT";
   const amount = validated.amount ?? order.totalAmount;
 
-  // Persist VALID payment record before confirmation. Keep it even if stock deduction fails.
-  const { payment } = await ensurePaymentRecord({
-    order,
-    tranId: order.tranId,
-    valId,
-    amount,
-    currency,
-    status: "VALID",
-    cardType,
-  });
+  // Complete successful payment atomically: verify eligibility, deduct stock,
+  // confirm order, and persist VALID payment record in one transaction.
+  const outcome = await runInTransaction(async (session) => {
+    const freshOrder = await Order.findOne({ _id: order._id }).session(session);
+    if (!freshOrder) {
+      throw new AppError(404, "Order not found for this transaction.");
+    }
 
-  // Atomic stock deduction + order confirmation. Use a transaction when supported.
-  const deductAndConfirm = async (session = null) => {
-    const opts = session ? { session, new: true } : { new: true };
+    if (freshOrder.status === "confirmed" && freshOrder.paymentStatus === "paid") {
+      const existingValid = await Payment.findOne({ tranId: freshOrder.tranId, status: "VALID" }).session(session);
+      return { type: "already_confirmed", order: freshOrder, payment: existingValid };
+    }
+
+    if (freshOrder.status === "cancelled" && freshOrder.paymentStatus === "refund_pending") {
+      const { payment } = await ensurePaymentRecord({
+        order: freshOrder,
+        tranId: freshOrder.tranId,
+        valId,
+        amount,
+        currency,
+        status: "VALID",
+        cardType,
+        session,
+      });
+      return { type: "refund_pending", order: freshOrder, payment };
+    }
+
+    if (!isConfirmableOrder(freshOrder)) {
+      return { type: "not_payable", order: freshOrder };
+    }
+
+    // Conditional atomic stock deduction (overselling protection).
     const updatedBatch = await Batch.findOneAndUpdate(
-      { _id: order.batchId, status: "open", availableKg: { $gte: order.quantityKg } },
-      { $inc: { availableKg: -order.quantityKg } },
-      opts
+      {
+        _id: freshOrder.batchId,
+        status: "open",
+        availableKg: { $gte: freshOrder.quantityKg },
+      },
+      { $inc: { availableKg: -freshOrder.quantityKg } },
+      { session, new: true }
     );
 
     if (!updatedBatch) {
+      // Validated payment cannot be fulfilled safely. Persist VALID record and
+      // mark order for refund review atomically in the same transaction.
+      const { payment } = await ensurePaymentRecord({
+        order: freshOrder,
+        tranId: freshOrder.tranId,
+        valId,
+        amount,
+        currency,
+        status: "VALID",
+        cardType,
+        session,
+      });
+
       await Order.updateOne(
-        { _id: order._id, status: { $in: ["pending", "confirmed"] }, paymentStatus: { $in: ["unpaid", "paid"] } },
+        {
+          _id: freshOrder._id,
+          $or: [
+            { status: "pending", paymentStatus: "unpaid" },
+            { status: "failed", paymentStatus: "unpaid" },
+            { status: "cancelled", paymentStatus: "refund_pending" },
+          ],
+        },
         { $set: { status: "cancelled", paymentStatus: "refund_pending" } },
-        session ? { session } : {}
+        { session }
       );
-      return { stockDeducted: false };
+
+      const updatedOrder = await Order.findById(freshOrder._id).session(session);
+      return { type: "refund_pending", order: updatedOrder, payment };
     }
 
     const confirmResult = await Order.updateOne(
-      { _id: order._id, status: "pending", paymentStatus: "unpaid", tranId: order.tranId },
+      {
+        _id: freshOrder._id,
+        tranId: freshOrder.tranId,
+        $or: [
+          { status: "pending", paymentStatus: "unpaid" },
+          { status: "failed", paymentStatus: "unpaid" },
+        ],
+      },
       { $set: { status: "confirmed", paymentStatus: "paid" } },
-      session ? { session } : {}
+      { session }
     );
 
     if (confirmResult.modifiedCount === 0) {
-      const fresh = await Order.findById(order._id).session(session || null);
-      if (fresh?.status === "confirmed" && fresh?.paymentStatus === "paid") {
-        return { stockDeducted: true, alreadyConfirmed: true };
+      // Another callback/request won the race. Restore stock and return idempotent result.
+      await Batch.updateOne(
+        { _id: freshOrder.batchId },
+        { $inc: { availableKg: freshOrder.quantityKg } },
+        { session }
+      );
+      const racedOrder = await Order.findById(freshOrder._id).session(session);
+      const existingValid = await Payment.findOne({ tranId: freshOrder.tranId, status: "VALID" }).session(session);
+      if (racedOrder?.status === "confirmed" && racedOrder?.paymentStatus === "paid") {
+        return { type: "already_confirmed", order: racedOrder, payment: existingValid };
       }
-      // Unexpected state: restore stock.
-      await Batch.updateOne({ _id: order.batchId }, { $inc: { availableKg: order.quantityKg } }, session ? { session } : {});
-      return { stockDeducted: false, conflict: true };
+      return { type: "not_payable", order: racedOrder, payment: existingValid };
     }
 
-    return { stockDeducted: true };
-  };
+    const { payment } = await ensurePaymentRecord({
+      order: freshOrder,
+      tranId: freshOrder.tranId,
+      valId,
+      amount,
+      currency,
+      status: "VALID",
+      cardType,
+      session,
+    });
 
-  let outcome;
-  try {
-    const session = await mongoose.startSession();
-    try {
-      await session.withTransaction(async () => {
-        outcome = await deductAndConfirm(session);
-      });
-    } finally {
-      await session.endSession();
-    }
-  } catch (err) {
-    // Fallback when transactions are not supported (e.g. standalone MongoDB).
-    const msg = String(err?.message || "");
-    const unsupported = err?.code === 20 || /Transaction numbers|replica set|mongos/i.test(msg);
-    if (!unsupported) throw err;
-    outcome = await deductAndConfirm(null);
+    const confirmedOrder = await Order.findById(freshOrder._id).session(session);
+    return { type: "confirmed", order: confirmedOrder, payment };
+  });
+
+  if (outcome.type === "already_confirmed") {
+    return {
+      alreadyProcessed: true,
+      order: outcome.order,
+      payment: outcome.payment,
+      redirectUrl: getFrontendResultUrl("success", { tranId: order.tranId, orderId: String(order._id) }),
+    };
   }
 
-  const freshOrder = await Order.findById(order._id);
-  if (outcome?.stockDeducted) {
+  if (outcome.type === "confirmed") {
     return {
-      alreadyProcessed: Boolean(outcome.alreadyConfirmed),
-      order: freshOrder,
-      payment,
+      alreadyProcessed: false,
+      order: outcome.order,
+      payment: outcome.payment,
       paymentValid: true,
       stockDeducted: true,
       redirectUrl: getFrontendResultUrl("success", { tranId: order.tranId, orderId: String(order._id) }),
     };
   }
 
+  if (outcome.type === "refund_pending") {
+    return {
+      alreadyProcessed: false,
+      order: outcome.order,
+      payment: outcome.payment,
+      paymentValid: true,
+      stockDeducted: false,
+      refundPending: true,
+      redirectUrl: getFrontendResultUrl("fail", {
+        tranId: order.tranId,
+        orderId: String(order._id),
+        reason: "stock_unavailable_refund_pending",
+      }),
+    };
+  }
+
   return {
-    alreadyProcessed: false,
-    order: freshOrder,
-    payment,
-    paymentValid: true,
-    stockDeducted: false,
-    refundPending: !outcome?.conflict,
+    alreadyProcessed: true,
+    order: outcome.order,
     redirectUrl: getFrontendResultUrl("fail", {
       tranId: order.tranId,
       orderId: String(order._id),
-      reason: outcome?.conflict ? "order_state_conflict" : "stock_unavailable_refund_pending",
+      reason: "order_not_payable",
     }),
   };
 }
@@ -432,7 +576,7 @@ export async function handlePaymentFail(payloadBody) {
   const payload = extractCallbackPayload(payloadBody);
   const order = await findOrderByTranIdOrThrow(payload.tranId);
 
-  // Do not override a confirmed/paid or refund-pending valid payment.
+  // Never downgrade a confirmed/paid order.
   if (order.status === "confirmed" && order.paymentStatus === "paid") {
     return {
       alreadyProcessed: true,
@@ -440,6 +584,8 @@ export async function handlePaymentFail(payloadBody) {
       redirectUrl: getFrontendResultUrl("success", { tranId: order.tranId, orderId: String(order._id) }),
     };
   }
+
+  // Preserve validated-payment refund-pending state.
   if (order.paymentStatus === "refund_pending") {
     return {
       alreadyProcessed: true,
@@ -458,6 +604,9 @@ export async function handlePaymentFail(payloadBody) {
     cardType: payload.cardType,
   });
 
+  // Only mark as failed when the order is still awaiting payment.
+  // This does NOT block a later genuinely validated success callback, because
+  // success handling re-validates with SSLCommerz and accepts failed/unpaid.
   if (order.status === "pending" && order.paymentStatus === "unpaid") {
     await Order.updateOne(
       { _id: order._id, status: "pending", paymentStatus: "unpaid" },
@@ -477,6 +626,7 @@ export async function handlePaymentCancel(payloadBody) {
   const payload = extractCallbackPayload(payloadBody);
   const order = await findOrderByTranIdOrThrow(payload.tranId);
 
+  // Never downgrade a confirmed/paid order.
   if (order.status === "confirmed" && order.paymentStatus === "paid") {
     return {
       alreadyProcessed: true,
@@ -484,6 +634,8 @@ export async function handlePaymentCancel(payloadBody) {
       redirectUrl: getFrontendResultUrl("success", { tranId: order.tranId, orderId: String(order._id) }),
     };
   }
+
+  // Preserve validated-payment refund-pending state.
   if (order.paymentStatus === "refund_pending") {
     return {
       alreadyProcessed: true,
@@ -502,6 +654,8 @@ export async function handlePaymentCancel(payloadBody) {
     cardType: payload.cardType,
   });
 
+  // Only mark as failed when the order is still awaiting payment.
+  // This does NOT block a later genuinely validated success callback.
   if (order.status === "pending" && order.paymentStatus === "unpaid") {
     await Order.updateOne(
       { _id: order._id, status: "pending", paymentStatus: "unpaid" },

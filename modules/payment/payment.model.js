@@ -35,7 +35,10 @@ const paymentSchema = new mongoose.Schema(
   }
 );
 
-paymentSchema.index({ tranId: 1 });
+// DB-level duplicate protection for callback retries/races.
+// Same tranId+status is treated as the same payment attempt outcome.
+// Different statuses for the same tranId remain allowed (e.g. FAILED then VALID).
+paymentSchema.index({ tranId: 1, status: 1 }, { unique: true });
 paymentSchema.index({ orderId: 1 });
 paymentSchema.index({ buyerEmail: 1, createdAt: -1 });
 paymentSchema.index({ operatorEmail: 1, createdAt: -1 });

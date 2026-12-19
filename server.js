@@ -19,6 +19,44 @@ import { errorHandler } from "./middlewares/errorHandler.js";
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+function validateEnv() {
+  const required = ["MONGODB_URI", "BETTER_AUTH_SECRET", "BETTER_AUTH_URL", "CLIENT_URL"];
+  const phase4 = [
+    "SSLCOMMERZ_STORE_ID",
+    "SSLCOMMERZ_STORE_PASSWORD",
+    "GEMINI_API_KEY",
+  ];
+  const recommended = [
+    "SSLCOMMERZ_IS_SANDBOX",
+    "SSLCOMMERZ_SUCCESS_URL",
+    "SSLCOMMERZ_FAIL_URL",
+    "SSLCOMMERZ_CANCEL_URL",
+    "CLIENT_PAYMENT_SUCCESS_URL",
+    "CLIENT_PAYMENT_FAIL_URL",
+    "CLIENT_PAYMENT_CANCEL_URL",
+    "GEMINI_MODEL",
+  ];
+
+  const missingRequired = required.filter((key) => !process.env[key]?.trim());
+  const missingPhase4 = phase4.filter((key) => !process.env[key]?.trim());
+  const missingRecommended = recommended.filter((key) => !process.env[key]?.trim());
+
+  if (missingRequired.length > 0) {
+    console.error(`Missing required environment variables: ${missingRequired.join(", ")}`);
+  }
+  if (missingPhase4.length > 0) {
+    console.warn(
+      `Phase 4 credentials not configured (features will fail until set): ${missingPhase4.join(", ")}`
+    );
+  }
+  if (missingRecommended.length > 0) {
+    console.warn(`Missing recommended environment variables: ${missingRecommended.join(", ")}`);
+  }
+  if (process.env.SSLCOMMERZ_IS_SANDBOX?.trim() === "false") {
+    console.warn("SSLCOMMERZ_IS_SANDBOX is false. Use Sandbox mode unless you intentionally configured production.");
+  }
+}
+
 function getTrustedOrigins() {
   const origins = [
     process.env.CLIENT_URL,
@@ -97,6 +135,7 @@ app.use(notFound);
 app.use(errorHandler);
 
 async function startServer() {
+  validateEnv();
   await connectDB();
   initAuth();
 
