@@ -142,14 +142,16 @@ beforeEach(() => {
   };
 
   global.fetch = async (url) => {
-    if (String(url).includes('validationserverAPI.php')) {
+    const urlStr = String(url);
+    if (urlStr.includes('validationserverAPI.php')) {
+      const requestedValId = new URL(urlStr).searchParams.get('val_id') || 'VAL123';
       return {
         ok: true,
         async text() {
           return JSON.stringify({
             status: 'VALID',
             tran_id: orderState.tranId,
-            val_id: 'VAL123',
+            val_id: requestedValId,
             amount: String(orderState.totalAmount),
             currency: 'BDT',
             card_type: 'VISA',
@@ -327,4 +329,38 @@ test('11) invalid val_id/amount/tran mismatch are rejected safely', async () => 
   assert.equal(invalid.paymentValid, false);
   assert.equal(orderState.status, 'failed');
   assert.equal(batchState.availableKg, 10);
+});
+
+test('12) missing amount/currency or missing/mismatched val_id are rejected safely', async () => {
+  const base = () => ({
+    status: 'VALID',
+    tran_id: orderState.tranId,
+    val_id: 'VAL123',
+    amount: String(orderState.totalAmount),
+    currency: 'BDT',
+  });
+
+  const cases = [
+    { name: 'missing amount', response: { ...base(), amount: undefined, currency_amount: undefined } },
+    { name: 'missing currency', response: { ...base(), currency: undefined } },
+    { name: 'mismatched val_id', response: { ...base(), val_id: 'OTHER_VAL' } },
+    { name: 'missing val_id', response: { ...base(), val_id: undefined } },
+  ];
+
+  for (const c of cases) {
+    orderState.status = 'pending';
+    orderState.paymentStatus = 'unpaid';
+    batchState.availableKg = 10;
+    // remove undefined keys so they are truly missing
+    const payload = { ...c.response };
+    Object.keys(payload).forEach((k) => payload[k] === undefined && delete payload[k]);
+    global.fetch = async () => ({ ok: true, async text() { return JSON.stringify(payload); } });
+
+    const result = await handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'VAL123', amount: '1050', currency: 'BDT' });
+    assert.equal(result.paymentValid, false, c.name + ': should be invalid');
+    assert.equal(orderState.status, 'failed', c.name + ': order should fail safely');
+    assert.equal(orderState.paymentStatus, 'unpaid', c.name + ': payment should remain unpaid');
+    assert.equal(batchState.availableKg, 10, c.name + ': stock must not be deducted');
+    assert.equal(paymentRecords.filter((p) => p.status === 'VALID').length, 0, c.name + ': no VALID payment');
+  }
 });

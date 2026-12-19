@@ -193,12 +193,29 @@ async function validateWithSslCommerz(valId, tranId, expectedAmount) {
     return { valid: false, data, reason: "Transaction ID mismatch." };
   }
 
-  const validatedAmount = data?.amount ?? data?.currency_amount;
-  if (validatedAmount !== undefined && !amountsMatch(validatedAmount, expectedAmount)) {
+  const responseValId = data?.val_id;
+  if (typeof responseValId !== "string" || !responseValId.trim()) {
+    return { valid: false, data, reason: "Validation ID missing from gateway response." };
+  }
+  if (responseValId.trim() !== String(valId)) {
+    return { valid: false, data, reason: "Validation ID mismatch." };
+  }
+
+  const hasAmount = data?.amount !== undefined && data?.amount !== null && data?.amount !== "";
+  const hasCurrencyAmount = data?.currency_amount !== undefined && data?.currency_amount !== null && data?.currency_amount !== "";
+  if (!hasAmount && !hasCurrencyAmount) {
+    return { valid: false, data, reason: "Payment amount missing from gateway response." };
+  }
+  const validatedAmount = hasAmount ? data.amount : data.currency_amount;
+  const numericAmount = Number(validatedAmount);
+  if (!Number.isFinite(numericAmount) || !amountsMatch(numericAmount, expectedAmount)) {
     return { valid: false, data, reason: "Payment amount mismatch." };
   }
 
-  const currency = String(data?.currency || "BDT").toUpperCase();
+  if (typeof data?.currency !== "string" || !data.currency.trim()) {
+    return { valid: false, data, reason: "Payment currency missing from gateway response." };
+  }
+  const currency = data.currency.trim().toUpperCase();
   if (currency !== "BDT") {
     return { valid: false, data, reason: "Payment currency mismatch." };
   }
