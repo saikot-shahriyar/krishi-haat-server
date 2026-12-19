@@ -161,25 +161,47 @@ export function validateBatchListQuery(req) {
     else out.district = q.district.trim().slice(0, 100);
   }
 
-  const allowedSort = new Set(["price_asc", "price_desc", "harvest_asc", "harvest_desc", "newest"]);
+  const sortAliases = {
+    "price-asc": "price_asc",
+    "price-desc": "price_desc",
+    "harvest-asc": "harvest_asc",
+    "harvest-desc": "harvest_desc",
+    price_asc: "price_asc",
+    price_desc: "price_desc",
+    harvest_asc: "harvest_asc",
+    harvest_desc: "harvest_desc",
+    newest: "newest",
+  };
   if (q.sort !== undefined) {
-    if (typeof q.sort !== "string" || !allowedSort.has(q.sort)) {
-      errors.sort = "sort must be one of: price_asc, price_desc, harvest_asc, harvest_desc, newest.";
+    if (typeof q.sort !== "string" || !sortAliases[q.sort]) {
+      errors.sort = "sort must be one of: price-asc, price-desc, harvest-asc, price_asc, price_desc, harvest_asc, harvest_desc, newest.";
     } else {
-      out.sort = q.sort;
+      out.sort = sortAliases[q.sort];
     }
   } else {
     out.sort = "newest";
   }
 
   const pageRaw = q.page === undefined ? "1" : q.page;
-  const limitRaw = q.limit === undefined ? "9" : q.limit;
-  const page = Number.parseInt(String(pageRaw), 10);
-  const limit = Number.parseInt(String(limitRaw), 10);
-  if (!Number.isInteger(page) || page < 1) errors.page = "page must be a positive integer.";
-  else out.page = page;
-  if (!Number.isInteger(limit) || limit < 1 || limit > 50) errors.limit = "limit must be an integer between 1 and 50.";
-  else out.limit = limit;
+  const pageStr = String(pageRaw).trim();
+  const page = Number(pageStr);
+  if (!/^\d+$/.test(pageStr) || !Number.isInteger(page) || page < 1) {
+    errors.page = "page must be a positive integer.";
+  } else {
+    out.page = page;
+  }
+
+  // Challenge requirement: public batches listing returns exactly 9 items per page.
+  if (q.limit !== undefined) {
+    const limit = Number.parseInt(String(q.limit), 10);
+    if (!Number.isInteger(limit) || limit !== 9) {
+      errors.limit = "limit must be 9.";
+    } else {
+      out.limit = 9;
+    }
+  } else {
+    out.limit = 9;
+  }
 
   if (Object.keys(errors).length > 0) throw new AppError(400, "Validation failed.", errors);
   return { query: out };
