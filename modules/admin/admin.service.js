@@ -1,7 +1,9 @@
 import { User } from "../user/user.model.js";
 import { Batch } from "../batch/batch.model.js";
+import { Order } from "../order/order.model.js";
 import { Payment } from "../payment/payment.model.js";
 import { AppError } from "../../utils/AppError.js";
+import { validateObjectId } from "../../utils/validation.js";
 
 export async function getAdminStats() {
   const [userStats] = await User.aggregate([
@@ -131,4 +133,106 @@ export async function listAdminPayments(query = {}) {
     totalPages: Math.max(1, Math.ceil(total / limit)),
     totalValidRevenue: revenueAgg?.[0]?.totalValidRevenue || 0,
   };
+}
+
+const USER_ROLES = ["user", "operator", "admin"];
+
+export async function listAdminUsers(query = {}) {
+  const { page, limit } = parsePagination(query, 10);
+  const filter = {};
+
+  if (query.role !== undefined && query.role !== "") {
+    if (typeof query.role !== "string" || !USER_ROLES.includes(query.role)) {
+      throw new AppError(400, "Validation failed.", { role: `role must be one of: ${USER_ROLES.join(", ")}.` });
+    }
+    filter.role = query.role;
+  }
+
+  if (query.isVerified !== undefined && query.isVerified !== "") {
+    if (query.isVerified === "true" || query.isVerified === true) filter.isVerified = true;
+    else if (query.isVerified === "false" || query.isVerified === false) filter.isVerified = false;
+    else throw new AppError(400, "Validation failed.", { isVerified: "isVerified must be true or false." });
+  }
+
+  const skip = (page - 1) * limit;
+  const [users, total] = await Promise.all([
+    User.find(filter).select("name email image role phone district address farmName isVerified createdAt").sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit),
+    User.countDocuments(filter),
+  ]);
+
+  return { users, total, page, totalPages: Math.max(1, Math.ceil(total / limit)) };
+}
+
+export async function setOperatorVerification(userId, isVerified) {
+  validateObjectId(userId, "id");
+  if (typeof isVerified !== "boolean") {
+    throw new AppError(400, "Validation failed.", { isVerified: "isVerified must be a boolean." });
+  }
+
+  const user = await User.findById(userId).select("name email image role phone district address farmName isVerified createdAt");
+  if (!user) throw new AppError(404, "User not found.");
+  if (user.role !== "operator") {
+    throw new AppError(400, "Validation failed.", { role: "Only operator accounts can be verified or unverified." });
+  }
+
+  user.isVerified = isVerified;
+  await user.save();
+  return user;
+}
+
+export async function getAdminAnalytics() {
+  const [revenueByCategory, ordersPerMonth] = await Promise.all([
+    Payment.aggregate([
+      { $match: { status: "VALID" } },
+      {
+        $lookup: {
+          from: "batches",
+          localField: "batchId",
+          foreignField: "_id",
+          as: "batch",
+        },
+      },
+      { $unwind: { path: "$batch", preserveNullAndEmptyArrays: true } },
+      {
+        $group: {
+          _id: { $ifNull: ["$batch.category", "$cropName"] },
+          totalRevenue: { $sum: "$amount" },
+          totalTransactions: { $sum: 1 },
+        },
+      },
+      { $sort: { totalRevenue: -1, _id: 1 } },
+      {
+        $project: {
+          _id: 0,
+          category: "$_id",
+          totalRevenue: 1,
+          totalTransactions: 1,
+        },
+      },
+    ]),
+    Order.aggregate([
+      {
+        $group: {
+          _id: {
+            year: { $year: "$createdAt" },
+            month: { $month: "$createdAt" },
+          },
+          totalOrders: { $sum: 1 },
+          totalAmount: { $sum: "$totalAmount" },
+        },
+      },
+      { $sort: { "_id.year": 1, "_id.month": 1 } },
+      {
+        $project: {
+          _id: 0,
+          year: "$_id.year",
+          month: "$_id.month",
+          totalOrders: 1,
+          totalAmount: 1,
+        },
+      },
+    ]),
+  ]);
+
+  return { revenueByCategory, ordersPerMonth };
 }

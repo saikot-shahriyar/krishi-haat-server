@@ -1,4 +1,6 @@
 import { User } from "./user.model.js";
+import { Order } from "../order/order.model.js";
+import { Payment } from "../payment/payment.model.js";
 import { AppError } from "../../utils/AppError.js";
 
 const SAFE_USER_FIELDS = [
@@ -69,4 +71,47 @@ export async function updateMyProfile(authUser, updates) {
   }
 
   return toProfile(user);
+}
+
+export async function getMyDashboardOverview(authUser) {
+  const email = authUser?.email;
+  if (!email) {
+    throw new AppError(401, "Unauthorized: invalid or missing token.");
+  }
+
+  const [orderStats] = await Order.aggregate([
+    { $match: { buyerEmail: email } },
+    {
+      $group: {
+        _id: null,
+        totalOrders: { $sum: 1 },
+        activeOrders: {
+          $sum: {
+            $cond: [{ $in: ["$status", ["confirmed", "dispatched"]] }, 1, 0],
+          },
+        },
+        totalKgPurchased: {
+          $sum: {
+            $cond: [
+              { $in: ["$status", ["confirmed", "dispatched", "delivered"]] },
+              "$quantityKg",
+              0,
+            ],
+          },
+        },
+      },
+    },
+  ]);
+
+  const [paymentStats] = await Payment.aggregate([
+    { $match: { buyerEmail: email, status: "VALID" } },
+    { $group: { _id: null, totalSpent: { $sum: "$amount" } } },
+  ]);
+
+  return {
+    totalOrders: orderStats?.totalOrders || 0,
+    activeOrders: orderStats?.activeOrders || 0,
+    totalKgPurchased: orderStats?.totalKgPurchased || 0,
+    totalSpent: paymentStats?.totalSpent || 0,
+  };
 }

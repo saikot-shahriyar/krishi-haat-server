@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { Order } from "./order.model.js";
 import { Batch } from "../batch/batch.model.js";
+import { Payment } from "../payment/payment.model.js";
 import { AppError } from "../../utils/AppError.js";
 import { validateObjectId } from "../../utils/validation.js";
 import { initiateSslPaymentForOrder } from "../payment/payment.service.js";
@@ -121,11 +122,29 @@ export async function getOperatorOrders(authUser, query = {}) {
 
 export async function getOrdersForBatch(batchId, authUser, query = {}) {
   validateObjectId(batchId, "id");
-  const batch = await Batch.findById(batchId).select("_id operatorEmail");
+  const batch = await Batch.findById(batchId).select("_id operatorEmail totalKg availableKg");
   if (!batch) throw new AppError(404, "Batch not found.");
   if (!authUser?.email || batch.operatorEmail !== authUser.email) {
     throw new AppError(403, "Forbidden: you do not own this batch.");
   }
   const filter = { batchId: batch._id, ...buildStatusFilter(query, ['pending','confirmed','dispatched','delivered','failed','cancelled']) };
-  return Order.find(filter).sort({ createdAt: -1, _id: -1 });
+  const [orders, totalOrders, revenueAgg] = await Promise.all([
+    Order.find(filter).sort({ createdAt: -1, _id: -1 }),
+    Order.countDocuments({ batchId: batch._id }),
+    Payment.aggregate([
+      { $match: { batchId: batch._id, status: "VALID" } },
+      { $group: { _id: null, revenue: { $sum: "$amount" } } },
+    ]),
+  ]);
+
+  const totalKgSold = Math.max(0, (batch.totalKg || 0) - (batch.availableKg || 0));
+  return {
+    orders,
+    summary: {
+      totalOrders,
+      totalKgSold,
+      kgLeft: batch.availableKg || 0,
+      revenue: revenueAgg?.[0]?.revenue || 0,
+    },
+  };
 }

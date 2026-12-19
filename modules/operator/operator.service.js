@@ -44,3 +44,42 @@ export async function getOperatorStats(authUser) {
     totalRevenue: revenueStats?.totalRevenue || 0,
   };
 }
+
+const BATCH_STATUSES = ["open", "dispatched", "delivered", "cancelled"];
+
+export async function getMyBatches(authUser, query = {}) {
+  const email = authUser?.email;
+  if (!email) throw new AppError(401, "Unauthorized: invalid or missing token.");
+
+  const filter = { operatorEmail: email };
+  if (query.status !== undefined && query.status !== "") {
+    if (typeof query.status !== "string" || !BATCH_STATUSES.includes(query.status)) {
+      throw new AppError(400, "Validation failed.", {
+        status: `status must be one of: ${BATCH_STATUSES.join(", ")}.`,
+      });
+    }
+    filter.status = query.status;
+  }
+
+  const pageRaw = query.page === undefined ? 1 : Number.parseInt(String(query.page), 10);
+  const limitRaw = query.limit === undefined ? 20 : Number.parseInt(String(query.limit), 10);
+  if (!Number.isInteger(pageRaw) || pageRaw < 1) {
+    throw new AppError(400, "Validation failed.", { page: "page must be a positive integer." });
+  }
+  if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 50) {
+    throw new AppError(400, "Validation failed.", { limit: "limit must be an integer between 1 and 50." });
+  }
+
+  const skip = (pageRaw - 1) * limitRaw;
+  const [batches, total] = await Promise.all([
+    Batch.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limitRaw),
+    Batch.countDocuments(filter),
+  ]);
+
+  return {
+    batches,
+    total,
+    page: pageRaw,
+    totalPages: Math.max(1, Math.ceil(total / limitRaw)),
+  };
+}

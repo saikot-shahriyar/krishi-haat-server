@@ -44,8 +44,12 @@ export const deleteBatchController = asyncHandler(async (req, res) => {
 });
 
 export const getBatchOrdersController = asyncHandler(async (req, res) => {
-  const orders = await getOrdersForBatch(req.params.id, req.user, req.query || {});
-  return sendResponse(res, { statusCode: 200, message: "Batch orders fetched successfully.", data: { orders } });
+  const result = await getOrdersForBatch(req.params.id, req.user, req.query || {});
+  return sendResponse(res, {
+    statusCode: 200,
+    message: "Batch orders fetched successfully.",
+    data: { orders: result.orders, summary: result.summary },
+  });
 });
 
 export const updateBatchStatusController = asyncHandler(async (req, res) => {
