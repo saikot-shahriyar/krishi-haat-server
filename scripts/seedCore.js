@@ -1,13 +1,93 @@
 import mongoose from "mongoose";
 
 export const SEED_CONFIRM_VALUE = "YES_I_UNDERSTAND";
+export const SEED_EXISTING_USER_PROMOTION_CONFIRM = "YES_I_UNDERSTAND";
 
 export function assertSeedSafety(env = process.env) {
-  if (env.NODE_ENV === "production" && env.SEED_CONFIRM !== SEED_CONFIRM_VALUE) {
+  // Require explicit confirmation for EVERY seed execution (all environments/DB targets).
+  if (env.SEED_CONFIRM !== SEED_CONFIRM_VALUE) {
     throw new Error(
-      `Refusing to run seed in production without explicit confirmation. Set SEED_CONFIRM=${SEED_CONFIRM_VALUE} to proceed intentionally.`
+      `Refusing to run seed without explicit confirmation. Set SEED_CONFIRM=${SEED_CONFIRM_VALUE} to proceed intentionally.`
     );
   }
+}
+
+export function canPromoteExistingDemoUser(env = process.env) {
+  return env.SEED_ALLOW_EXISTING_USER_PROMOTION === SEED_EXISTING_USER_PROMOTION_CONFIRM;
+}
+
+export function getMongoTargetInfo(mongoUri) {
+  if (typeof mongoUri !== "string" || !mongoUri.trim()) {
+    return { dbName: "(unknown)", host: "(unknown)" };
+  }
+
+  const raw = mongoUri.trim();
+  try {
+    // Works for mongodb:// and mongodb+srv:// in modern Node URL parsing.
+    const url = new URL(raw);
+    const dbName = decodeURIComponent((url.pathname || "").replace(/^\//, "")) || "(default)";
+    const host = url.host || "(unknown)";
+    return { dbName, host };
+  } catch {
+    // Best-effort redaction only; never return credentials.
+    const withoutCreds = raw.replace(/^[a-z0-9+]+:\/\/[^@/]+@/i, (m) => {
+      const scheme = m.slice(0, m.indexOf("://") + 3);
+      return `${scheme}<credentials>@`;
+    });
+    const match = withoutCreds.match(/^[a-z0-9+]+:\/\/(?:<credentials>@)?([^/?]+)(?:\/([^?]*))?/i);
+    return {
+      host: match?.[1] || "(unknown)",
+      dbName: match?.[2] ? decodeURIComponent(match[2]) : "(default)",
+    };
+  }
+}
+
+export const SEED_SMOKE_TEST_MODE_CONFIRM = "YES_I_UNDERSTAND";
+export const TEST_DB_NAME = "krishi-haat-test";
+
+export function resolveSeedMongoConfig(env = process.env) {
+  const smokeMode = env.SEED_SMOKE_TEST_MODE === SEED_SMOKE_TEST_MODE_CONFIRM;
+
+  if (smokeMode) {
+    const rawUri = env.TEST_MONGODB_URI;
+    if (typeof rawUri !== "string" || !rawUri.trim()) {
+      throw new Error(
+        "SEED_SMOKE_TEST_MODE is enabled but TEST_MONGODB_URI is missing. Set TEST_MONGODB_URI to an isolated disposable local/test MongoDB URI."
+      );
+    }
+
+    const mongoUri = rawUri.trim();
+    const target = getMongoTargetInfo(mongoUri);
+    if (target.dbName !== TEST_DB_NAME) {
+      throw new Error(
+        `TEST_MONGODB_URI database name must be exactly "${TEST_DB_NAME}" (found "${target.dbName}"). Refusing to connect.`
+      );
+    }
+
+    return {
+      mode: "smoke-test",
+      mongoUri,
+      dbName: TEST_DB_NAME,
+      host: target.host,
+      uriDbName: target.dbName,
+    };
+  }
+
+  // Normal manual seed path (existing behavior): use MONGODB_URI + fixed app DB name.
+  const rawUri = env.MONGODB_URI;
+  if (typeof rawUri !== "string" || !rawUri.trim()) {
+    throw new Error("MONGODB_URI is not set.");
+  }
+
+  const mongoUri = rawUri.trim();
+  const target = getMongoTargetInfo(mongoUri);
+  return {
+    mode: "manual",
+    mongoUri,
+    dbName: "krishi-haat-db",
+    host: target.host,
+    uriDbName: target.dbName,
+  };
 }
 
 export function getRequiredEnv(name, env = process.env) {
@@ -58,6 +138,32 @@ function oid(id) {
   return new mongoose.Types.ObjectId(id);
 }
 
+export function getBatchStockInconsistencies({ batches, orders }) {
+  const paidDeductStatuses = new Set(["confirmed", "dispatched", "delivered"]);
+  const deductedByBatch = new Map();
+
+  for (const order of orders) {
+    if (!paidDeductStatuses.has(order.status) || order.paymentStatus !== "paid") continue;
+    const key = String(order.batchId);
+    deductedByBatch.set(key, (deductedByBatch.get(key) || 0) + Number(order.quantityKg || 0));
+  }
+
+  return batches
+    .map((batch) => {
+      const deductedKg = deductedByBatch.get(String(batch._id)) || 0;
+      const expectedAvailableKg = Number(batch.totalKg) - deductedKg;
+      return {
+        batchId: String(batch._id),
+        title: batch.title,
+        totalKg: Number(batch.totalKg),
+        availableKg: Number(batch.availableKg),
+        deductedKg,
+        expectedAvailableKg,
+      };
+    })
+    .filter((row) => row.availableKg !== row.expectedAvailableKg);
+}
+
 export function buildSeedData(creds) {
   const now = new Date("2026-12-19T00:00:00.000Z");
   const harvestSoon = new Date("2026-12-28T00:00:00.000Z");
@@ -83,12 +189,13 @@ export function buildSeedData(creds) {
     { _id: oid("64b200000000000000000001"), cropId: crops[0]._id, cropName: crops[0].name, category: crops[0].category, title: "Himsagar Mango Pre-Order Lot A", description: "Premium orchard mangoes, pre-order for upcoming harvest.", image: crops[0].image, district: "Rajshahi", harvestDate: harvestSoon, totalKg: 500, availableKg: 500, pricePerKg: 120, minOrderKg: 5, deliveryCharge: 60, status: "open", operatorName: op1.name, operatorEmail: op1.email, farmName: op1.farmName, createdAt: now },
     { _id: oid("64b200000000000000000002"), cropId: crops[1]._id, cropName: crops[1].name, category: crops[1].category, title: "Winter Tomato Fresh Batch", description: "Vine-ripened tomatoes harvested at peak freshness.", image: crops[1].image, district: "Bogura", harvestDate: harvestSoon, totalKg: 300, availableKg: 180, pricePerKg: 45, minOrderKg: 10, deliveryCharge: 50, status: "open", operatorName: op2.name, operatorEmail: op2.email, farmName: op2.farmName, createdAt: now },
     { _id: oid("64b200000000000000000003"), cropId: crops[2]._id, cropName: crops[2].name, category: crops[2].category, title: "BRRI Dhan 28 Bulk Lot", description: "Bulk rice grain lot for household pre-order.", image: crops[2].image, district: "Naogaon", harvestDate: harvestMid, totalKg: 1000, availableKg: 1000, pricePerKg: 65, minOrderKg: 20, deliveryCharge: 100, status: "open", operatorName: op1.name, operatorEmail: op1.email, farmName: op1.farmName, createdAt: now },
+    // Sold-out open batch: stock fully deducted by confirmed+paid demo order DEMO-KH-SEED-0007.
     { _id: oid("64b200000000000000000004"), cropId: crops[3]._id, cropName: crops[3].name, category: crops[3].category, title: "Rui Fish Pond Harvest", description: "Fresh pond Rui fish, cleaned weight estimate by kg.", image: crops[3].image, district: "Mymensingh", harvestDate: harvestSoon, totalKg: 200, availableKg: 0, pricePerKg: 350, minOrderKg: 2, deliveryCharge: 80, status: "open", operatorName: op2.name, operatorEmail: op2.email, farmName: op2.farmName, createdAt: now },
     { _id: oid("64b200000000000000000005"), cropId: crops[4]._id, cropName: crops[4].name, category: crops[4].category, title: "Mustard Field Natural Honey", description: "Raw honey jar pre-order by kg equivalent.", image: crops[4].image, district: "Sirajganj", harvestDate: harvestMid, totalKg: 80, availableKg: 30, pricePerKg: 900, minOrderKg: 1, deliveryCharge: 70, status: "dispatched", operatorName: op1.name, operatorEmail: op1.email, farmName: op1.farmName, createdAt: now },
     { _id: oid("64b200000000000000000006"), cropId: crops[5]._id, cropName: crops[5].name, category: crops[5].category, title: "Turmeric Root Harvest Lot", description: "Fresh turmeric roots for household and spice use.", image: crops[5].image, district: "Bogura", harvestDate: harvestPast, totalKg: 150, availableKg: 50, pricePerKg: 110, minOrderKg: 5, deliveryCharge: 50, status: "delivered", operatorName: op2.name, operatorEmail: op2.email, farmName: op2.farmName, createdAt: now },
     { _id: oid("64b200000000000000000007"), cropId: crops[6]._id, cropName: crops[6].name, category: crops[6].category, title: "Sagor Banana Garden Lot", description: "Sweet Sagor bananas, direct from garden harvest.", image: crops[6].image, district: "Narsingdi", harvestDate: harvestLater, totalKg: 400, availableKg: 400, pricePerKg: 70, minOrderKg: 10, deliveryCharge: 60, status: "cancelled", operatorName: op1.name, operatorEmail: op1.email, farmName: op1.farmName, createdAt: now },
     { _id: oid("64b200000000000000000008"), cropId: crops[7]._id, cropName: crops[7].name, category: crops[7].category, title: "Red Lentil Winter Lot", description: "Clean red lentils packed after harvest.", image: crops[7].image, district: "Pabna", harvestDate: harvestMid, totalKg: 250, availableKg: 250, pricePerKg: 140, minOrderKg: 5, deliveryCharge: 60, status: "open", operatorName: op2.name, operatorEmail: op2.email, farmName: op2.farmName, createdAt: now },
-    { _id: oid("64b200000000000000000009"), cropId: crops[0]._id, cropName: crops[0].name, category: crops[0].category, title: "Himsagar Mango Late Season Lot", description: "Late season mango pre-order with limited stock.", image: crops[0].image, district: "Chapainawabganj", harvestDate: harvestLater, totalKg: 200, availableKg: 120, pricePerKg: 130, minOrderKg: 5, deliveryCharge: 70, status: "open", operatorName: op1.name, operatorEmail: op1.email, farmName: op1.farmName, createdAt: now },
+    { _id: oid("64b200000000000000000009"), cropId: crops[0]._id, cropName: crops[0].name, category: crops[0].category, title: "Himsagar Mango Late Season Lot", description: "Late season mango pre-order with limited stock.", image: crops[0].image, district: "Chapainawabganj", harvestDate: harvestLater, totalKg: 200, availableKg: 200, pricePerKg: 130, minOrderKg: 5, deliveryCharge: 70, status: "open", operatorName: op1.name, operatorEmail: op1.email, farmName: op1.farmName, createdAt: now },
     { _id: oid("64b200000000000000000010"), cropId: crops[1]._id, cropName: crops[1].name, category: crops[1].category, title: "Tomato Bulk Supply Lot", description: "Bulk tomato lot for family and small shops.", image: crops[1].image, district: "Jessore", harvestDate: harvestMid, totalKg: 600, availableKg: 600, pricePerKg: 40, minOrderKg: 20, deliveryCharge: 80, status: "open", operatorName: op2.name, operatorEmail: op2.email, farmName: op2.farmName, createdAt: now },
   ];
 
@@ -109,6 +216,8 @@ export function buildSeedData(creds) {
     { _id: oid("64b300000000000000000005"), batchId: batches[2]._id, batchTitle: batches[2].title, cropName: batches[2].cropName, image: batches[2].image, harvestDate: batches[2].harvestDate, operatorEmail: batches[2].operatorEmail, farmName: batches[2].farmName, buyerName: buyer.name, buyerEmail: buyer.email, buyerPhone: buyer.phone, deliveryAddress: buyer.address, deliveryDistrict: buyer.district, quantityKg: 20, pricePerKg: 65, deliveryCharge: 100, totalAmount: 1400, status: "cancelled", paymentStatus: "unpaid", tranId: "DEMO-KH-SEED-0005", createdAt: now },
     // Cancelled + refund_pending with preserved VALID payment (representative refund case).
     { _id: oid("64b300000000000000000006"), batchId: batches[6]._id, batchTitle: batches[6].title, cropName: batches[6].cropName, image: batches[6].image, harvestDate: batches[6].harvestDate, operatorEmail: batches[6].operatorEmail, farmName: batches[6].farmName, buyerName: buyer.name, buyerEmail: buyer.email, buyerPhone: buyer.phone, deliveryAddress: buyer.address, deliveryDistrict: buyer.district, quantityKg: 10, pricePerKg: 70, deliveryCharge: 60, totalAmount: 760, status: "cancelled", paymentStatus: "refund_pending", tranId: "DEMO-KH-SEED-0006", createdAt: now },
+    // Confirmed + paid (VALID payment). Fully deducts batch 004 (200-200=0) to keep a consistent sold-out open batch.
+    { _id: oid("64b300000000000000000007"), batchId: batches[3]._id, batchTitle: batches[3].title, cropName: batches[3].cropName, image: batches[3].image, harvestDate: batches[3].harvestDate, operatorEmail: batches[3].operatorEmail, farmName: batches[3].farmName, buyerName: buyer.name, buyerEmail: buyer.email, buyerPhone: buyer.phone, deliveryAddress: buyer.address, deliveryDistrict: buyer.district, quantityKg: 200, pricePerKg: 350, deliveryCharge: 80, totalAmount: 70080, status: "confirmed", paymentStatus: "paid", tranId: "DEMO-KH-SEED-0007", createdAt: now },
   ];
 
   const payments = [
@@ -118,6 +227,7 @@ export function buildSeedData(creds) {
     { _id: oid("64b400000000000000000004"), orderId: orders[3]._id, batchId: orders[3].batchId, tranId: orders[3].tranId, valId: "DEMO-VAL-0004", amount: orders[3].totalAmount, currency: "BDT", status: "FAILED", cardType: "DEMO-SEED", buyerEmail: orders[3].buyerEmail, operatorEmail: orders[3].operatorEmail, cropName: orders[3].cropName, createdAt: now },
     { _id: oid("64b400000000000000000005"), orderId: orders[4]._id, batchId: orders[4].batchId, tranId: orders[4].tranId, valId: "DEMO-VAL-0005", amount: orders[4].totalAmount, currency: "BDT", status: "CANCELLED", cardType: "DEMO-SEED", buyerEmail: orders[4].buyerEmail, operatorEmail: orders[4].operatorEmail, cropName: orders[4].cropName, createdAt: now },
     { _id: oid("64b400000000000000000006"), orderId: orders[5]._id, batchId: orders[5].batchId, tranId: orders[5].tranId, valId: "DEMO-VAL-0006", amount: orders[5].totalAmount, currency: "BDT", status: "VALID", cardType: "DEMO-SEED", buyerEmail: orders[5].buyerEmail, operatorEmail: orders[5].operatorEmail, cropName: orders[5].cropName, createdAt: now },
+    { _id: oid("64b400000000000000000007"), orderId: orders[6]._id, batchId: orders[6].batchId, tranId: orders[6].tranId, valId: "DEMO-VAL-0007", amount: orders[6].totalAmount, currency: "BDT", status: "VALID", cardType: "DEMO-SEED", buyerEmail: orders[6].buyerEmail, operatorEmail: orders[6].operatorEmail, cropName: orders[6].cropName, createdAt: now },
   ];
 
   return { crops, batches, orders, payments };
