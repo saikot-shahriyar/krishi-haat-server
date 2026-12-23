@@ -147,6 +147,22 @@ export function verifyOperator(req, res, next) {
   return next();
 }
 
+/**
+ * Allows authenticated operator accounts to access read-only dashboard endpoints
+ * even when verification is pending. Management actions must still use verifyOperator.
+ */
+export function verifyOperatorAccount(req, res, next) {
+  if (!req.user) {
+    return unauthorized(res, "Unauthorized: authentication required.");
+  }
+
+  if (req.user.role !== "operator") {
+    return forbidden(res, "Forbidden: operator access required.");
+  }
+
+  return next();
+}
+
 export function verifyAdmin(req, res, next) {
   if (!req.user) {
     return unauthorized(res, "Unauthorized: authentication required.");
