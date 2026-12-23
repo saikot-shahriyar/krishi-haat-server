@@ -17,7 +17,7 @@ const paymentSchema = new mongoose.Schema(
     tranId: { type: String, required: true },
     valId: { type: String },
     amount: { type: Number, required: true },
-    currency: { type: String, required: true },
+    currency: { type: String, required: true, enum: ["BDT"] },
     status: {
       type: String,
       enum: PAYMENT_RECORD_STATUSES,

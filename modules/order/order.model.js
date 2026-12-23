@@ -29,7 +29,15 @@ const orderSchema = new mongoose.Schema(
     buyerPhone: { type: String, required: true },
     deliveryAddress: { type: String, required: true },
     deliveryDistrict: { type: String, required: true },
-    quantityKg: { type: Number, required: true },
+    quantityKg: {
+      type: Number,
+      required: true,
+      min: 1,
+      validate: {
+        validator: Number.isInteger,
+        message: "quantityKg must be a whole number.",
+      },
+    },
     pricePerKg: { type: Number, required: true },
     deliveryCharge: { type: Number, required: true },
     totalAmount: { type: Number, required: true },

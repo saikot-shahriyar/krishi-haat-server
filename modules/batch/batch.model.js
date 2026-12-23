@@ -32,7 +32,15 @@ const batchSchema = new mongoose.Schema(
     totalKg: { type: Number, required: true },
     availableKg: { type: Number, required: true },
     pricePerKg: { type: Number, required: true },
-    minOrderKg: { type: Number, required: true },
+    minOrderKg: {
+      type: Number,
+      required: true,
+      min: 1,
+      validate: {
+        validator: Number.isInteger,
+        message: "minOrderKg must be a whole number.",
+      },
+    },
     deliveryCharge: { type: Number, required: true },
     status: {
       type: String,
