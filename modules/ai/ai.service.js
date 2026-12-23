@@ -1,7 +1,7 @@
 import { Batch } from "../batch/batch.model.js";
 import { AppError } from "../../utils/AppError.js";
 
-const DEFAULT_MODEL = "gemini-1.5-flash";
+const DEFAULT_MODEL = "gemini-3.8-flash";
 const MAX_MESSAGE_LENGTH = 500;
 const MAX_BATCHES_IN_CONTEXT = 12;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
