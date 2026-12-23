@@ -99,6 +99,8 @@ function assertBatchOwner(batch, authUser) {
 
 export async function updateBatch(id, authUser, updates) {
   validateObjectId(id, "id");
+
+  // Pre-read for clear ownership/status/validation errors. Stock math is enforced atomically below.
   const batch = await Batch.findById(id);
   if (!batch) throw new AppError(404, "Batch not found.");
   assertBatchOwner(batch, authUser);
@@ -114,11 +116,6 @@ export async function updateBatch(id, authUser, updates) {
     });
   }
 
-  // Keep availableKg consistent with sold quantity when totalKg changes.
-  if (updates.totalKg !== undefined) {
-    updates.availableKg = updates.totalKg - soldKg;
-  }
-
   // Ensure minOrderKg is not greater than the effective totalKg.
   const effectiveTotalKg = updates.totalKg !== undefined ? updates.totalKg : batch.totalKg;
   const effectiveMinOrderKg = updates.minOrderKg !== undefined ? updates.minOrderKg : batch.minOrderKg;
@@ -128,9 +125,55 @@ export async function updateBatch(id, authUser, updates) {
     });
   }
 
-  Object.assign(batch, updates);
-  await batch.save();
-  return batch;
+  // Atomic update: never overwrite availableKg from a stale read.
+  // - When totalKg changes: adjust availableKg by the same delta against current DB values
+  //   and guard that new totalKg is not below currently sold quantity.
+  // - When totalKg does not change: do not touch availableKg at all.
+  const filter = { _id: id, operatorEmail: authUser.email, status: "open" };
+  let mongoUpdate;
+
+  if (updates.totalKg !== undefined) {
+    const newTotalKg = updates.totalKg;
+    const { totalKg, ...rest } = updates;
+    filter.$expr = { $gte: [newTotalKg, { $subtract: ["$totalKg", "$availableKg"] }] };
+    mongoUpdate = [
+      {
+        $set: {
+          ...rest,
+          totalKg: newTotalKg,
+          availableKg: { $add: ["$availableKg", { $subtract: [newTotalKg, "$totalKg"] }] },
+        },
+      },
+    ];
+  } else {
+    mongoUpdate = { $set: { ...updates } };
+  }
+
+  const updated = await Batch.findOneAndUpdate(filter, mongoUpdate, {
+    new: true,
+    runValidators: true,
+  });
+
+  if (!updated) {
+    // Re-read to return a clear, stable error after a concurrent change/race.
+    const latest = await Batch.findById(id);
+    if (!latest) throw new AppError(404, "Batch not found.");
+    assertBatchOwner(latest, authUser);
+    if (latest.status !== "open") {
+      throw new AppError(409, "Only open batches can be updated.");
+    }
+    if (updates.totalKg !== undefined) {
+      const latestSoldKg = Math.max(0, (latest.totalKg || 0) - (latest.availableKg || 0));
+      if (updates.totalKg < latestSoldKg) {
+        throw new AppError(400, "Validation failed.", {
+          totalKg: `totalKg cannot be less than already sold quantity (${latestSoldKg} kg).`,
+        });
+      }
+    }
+    throw new AppError(409, "Batch could not be updated due to a concurrent change. Please retry.");
+  }
+
+  return updated;
 }
 
 export async function deleteBatch(id, authUser) {
