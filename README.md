@@ -41,7 +41,6 @@ Each module organizes its routes, controllers, services, and models.
 
 Create a `.env` file in the server root directory and configure the required environment variables using `.env.example` as a reference.
 
-**Never commit `.env` files or expose API keys and credentials.**
 
 ## Related Links
 - **Client Repository:** [https://github.com/saikot-shahriyar/krishi-haat-client](https://github.com/saikot-shahriyar/krishi-haat-client)

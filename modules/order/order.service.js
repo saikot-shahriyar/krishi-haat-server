@@ -5,6 +5,7 @@ import { Payment } from "../payment/payment.model.js";
 import { AppError } from "../../utils/AppError.js";
 import { validateObjectId } from "../../utils/validation.js";
 import { initiateSslPaymentForOrder } from "../payment/payment.service.js";
+import { isHarvestDatePassed } from "../../utils/harvestDate.js";
 
 function generateTranId() {
   return `KH-${Date.now()}-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
@@ -17,14 +18,6 @@ function getBuyerIdentity(authUser) {
     throw new AppError(403, "Forbidden: buyer profile is incomplete.");
   }
   return { buyerName: name, buyerEmail: email };
-}
-
-function isHarvestDatePassed(harvestDate) {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const harvest = new Date(harvestDate);
-  harvest.setHours(0, 0, 0, 0);
-  return harvest < today;
 }
 
 export async function createOrder(authUser, payload) {
