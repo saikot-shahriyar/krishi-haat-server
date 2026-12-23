@@ -40,3 +40,14 @@ export function throwValidationErrors(errors, message = "Validation failed.") {
     throw new AppError(400, message, cleaned);
   }
 }
+
+export function isValidHttpUrl(value) {
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+

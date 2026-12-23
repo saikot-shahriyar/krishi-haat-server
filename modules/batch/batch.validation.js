@@ -1,5 +1,5 @@
 import { AppError } from "../../utils/AppError.js";
-import { isPlainObject } from "../../utils/validation.js";
+import { isPlainObject, isValidHttpUrl } from "../../utils/validation.js";
 
 const CROP_CATEGORIES = ["Fruit", "Vegetable", "Rice & Grain", "Fish", "Honey & Dairy", "Spice"];
 
@@ -76,6 +76,7 @@ export function validateCreateBatch(req) {
   const title = asTrimmedString(body.title, "title", errors, { required: true, max: 150 });
   const description = asTrimmedString(body.description, "description", errors, { required: true, max: 2000 });
   const image = asTrimmedString(body.image, "image", errors, { required: true, max: 500 });
+  if (image !== undefined && !isValidHttpUrl(image)) errors.image = "image must be a valid http(s) URL.";
   const district = asTrimmedString(body.district, "district", errors, { required: true, max: 100 });
   const harvestDate = asDate(body.harvestDate, "harvestDate", errors, { required: true });
   const totalKg = asPositiveNumber(body.totalKg, "totalKg", errors, { required: true, min: 1 });
@@ -111,7 +112,9 @@ export function validateUpdateBatch(req) {
     const v = asTrimmedString(body.description, "description", errors, { max: 2000 }); if (v !== undefined) updates.description = v;
   }
   if (Object.prototype.hasOwnProperty.call(body, "image") && !errors.image) {
-    const v = asTrimmedString(body.image, "image", errors, { max: 500 }); if (v !== undefined) updates.image = v;
+    const v = asTrimmedString(body.image, "image", errors, { max: 500 });
+    if (v !== undefined && !isValidHttpUrl(v)) errors.image = "image must be a valid http(s) URL.";
+    if (v !== undefined && !errors.image) updates.image = v;
   }
   if (Object.prototype.hasOwnProperty.call(body, "district") && !errors.district) {
     const v = asTrimmedString(body.district, "district", errors, { max: 100 }); if (v !== undefined) updates.district = v;

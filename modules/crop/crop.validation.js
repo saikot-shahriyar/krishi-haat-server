@@ -1,5 +1,5 @@
 import { AppError } from "../../utils/AppError.js";
-import { isPlainObject } from "../../utils/validation.js";
+import { isPlainObject, isValidHttpUrl } from "../../utils/validation.js";
 
 export const CROP_CATEGORIES = [
   "Fruit",
@@ -59,6 +59,7 @@ export function validateCreateCrop(req) {
   const name = asTrimmedString(body.name, "name", errors, { required: true, max: 100 });
   const category = asTrimmedString(body.category, "category", errors, { required: true, max: 50 });
   const image = asTrimmedString(body.image, "image", errors, { required: true, max: 500 });
+  if (image !== undefined && !isValidHttpUrl(image)) errors.image = "image must be a valid http(s) URL.";
   const season = asTrimmedString(body.season, "season", errors, { required: true, max: 100 });
   const description = asTrimmedString(body.description, "description", errors, { required: true, max: 1000 });
   const isActive = parseBoolean(body.isActive, "isActive", errors);
@@ -92,7 +93,13 @@ export function validateUpdateCrop(req) {
   for (const field of ["name", "image", "season", "description"]) {
     if (Object.prototype.hasOwnProperty.call(body, field) && !errors[field]) {
       const val = asTrimmedString(body[field], field, errors, { max: field === "description" ? 1000 : field === "image" ? 500 : 100 });
-      if (val !== undefined) updates[field] = val;
+      if (val !== undefined) {
+        if (field === "image" && !isValidHttpUrl(val)) {
+          errors.image = "image must be a valid http(s) URL.";
+        } else {
+          updates[field] = val;
+        }
+      }
     }
   }
   if (Object.prototype.hasOwnProperty.call(body, "category") && !errors.category) {

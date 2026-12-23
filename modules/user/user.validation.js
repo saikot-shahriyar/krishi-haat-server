@@ -1,5 +1,5 @@
 import { AppError } from "../../utils/AppError.js";
-import { isPlainObject } from "../../utils/validation.js";
+import { isPlainObject, isValidHttpUrl } from "../../utils/validation.js";
 
 const ALLOWED_PROFILE_FIELDS = new Set([
   "name",
@@ -64,7 +64,13 @@ export function validateUpdateMe(req) {
   for (const field of ["name", "image", "phone", "district", "address", "farmName"]) {
     if (Object.prototype.hasOwnProperty.call(body, field) && !errors[field]) {
       const value = validateOptionalString(body[field], field, errors);
-      if (value !== undefined) updates[field] = value;
+      if (value !== undefined) {
+        if (field === "image" && !isValidHttpUrl(value)) {
+          errors.image = "image must be a valid http(s) URL.";
+        } else {
+          updates[field] = value;
+        }
+      }
     }
   }
 
