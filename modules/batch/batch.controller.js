@@ -9,7 +9,8 @@ export const createBatchController = asyncHandler(async (req, res) => {
 });
 
 export const listBatchesController = asyncHandler(async (req, res) => {
-  const result = await listBatches(req.query || {});
+  const query = req.validatedQuery || {};
+  const result = await listBatches(query);
   return res.status(200).json({
     success: true,
     message: "Batches fetched successfully.",
@@ -18,12 +19,12 @@ export const listBatchesController = asyncHandler(async (req, res) => {
     page: Number(result.page),
     totalPages: Number(result.totalPages),
     query: {
-      search: req.query?.search || "",
-      category: req.query?.category || "",
-      district: req.query?.district || "",
-      sort: req.query?.sort || "newest",
+      search: query.search || "",
+      category: query.category || "",
+      district: query.district || "",
+      sort: query.sort || "newest",
       page: Number(result.page),
-      limit: Number(req.query?.limit || 9),
+      limit: Number(query.limit || 9),
     },
   });
 });

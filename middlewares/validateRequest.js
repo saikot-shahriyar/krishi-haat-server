@@ -20,13 +20,7 @@ export function validateRequest(validator) {
       if (result.body && isPlainObject(result.body)) req.body = result.body;
       if (result.params && isPlainObject(result.params)) req.params = result.params;
       if (result.query && isPlainObject(result.query)) {
-        try {
-          req.query = result.query;
-        } catch {
-          // Express 5 may expose req.query as getter-only.
-          for (const key of Object.keys(req.query || {})) delete req.query[key];
-          Object.assign(req.query, result.query);
-        }
+        req.validatedQuery = result.query;
       }
 
       next();
