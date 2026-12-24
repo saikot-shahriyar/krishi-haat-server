@@ -35,6 +35,38 @@ function pickAllowedRole(requestedRole) {
   return ALLOWED_PUBLIC_ROLES.has(normalized) ? normalized : "user";
 }
 
+export function buildPublicRegistrationUser(user, body = {}) {
+  // Public registration may only select user/operator; admin/invalid -> user.
+  const requestedRole = body.role ?? user?.role;
+  const role = pickAllowedRole(requestedRole);
+
+  // Public registration must never create admins or verified operators.
+  const data = {
+    ...user,
+    role,
+    isVerified: false,
+  };
+
+  const phone = sanitizeOptionalString(body.phone, 30);
+  const district = sanitizeOptionalString(body.district, 100);
+  const address = sanitizeOptionalString(body.address, 300);
+  const farmName = sanitizeOptionalString(body.farmName, 120);
+
+  if (role === "operator" && farmName === undefined) {
+    throw new APIError("BAD_REQUEST", {
+      message: "Farm name is required and must be a non-empty string for operator registration.",
+    });
+  }
+
+  if (phone !== undefined) data.phone = phone;
+  if (district !== undefined) data.district = district;
+  if (address !== undefined) data.address = address;
+  if (farmName !== undefined) data.farmName = farmName;
+
+  // Never accept admin/verified status from request payload.
+  return data;
+}
+
 let authInstance;
 
 export function initAuth() {
@@ -137,29 +169,7 @@ export function initAuth() {
         create: {
           before: async (user, ctx) => {
             const body = ctx?.body ?? {};
-            // Public registration may only select user/operator; admin/invalid -> user.
-            const requestedRole = body.role ?? user?.role;
-            const role = pickAllowedRole(requestedRole);
-
-            // Public registration must never create admins or verified operators.
-            const data = {
-              ...user,
-              role,
-              isVerified: false,
-            };
-
-            const phone = sanitizeOptionalString(body.phone, 30);
-            const district = sanitizeOptionalString(body.district, 100);
-            const address = sanitizeOptionalString(body.address, 300);
-            const farmName = sanitizeOptionalString(body.farmName, 120);
-
-            if (phone !== undefined) data.phone = phone;
-            if (district !== undefined) data.district = district;
-            if (address !== undefined) data.address = address;
-            if (farmName !== undefined) data.farmName = farmName;
-
-            // Never accept admin/verified status from request payload.
-            return { data };
+            return { data: buildPublicRegistrationUser(user, body) };
           },
         },
         update: {
