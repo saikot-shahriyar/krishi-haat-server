@@ -49,9 +49,12 @@ export async function createBatch(authUser, payload) {
 }
 
 export async function listBatches(query) {
-  const { page = 1, limit = 9, search = "", category, district, sort = "newest" } = query;
+  const { page = 1, limit = 9, search = "", category, district, sort = "newest", availableOnly } = query;
 
   const filter = { status: "open" };
+  if (availableOnly === true) {
+    filter.availableKg = { $gt: 0 };
+  }
   if (search) {
     const rx = new RegExp(escapeRegex(search), "i");
     filter.$or = [{ title: rx }, { cropName: rx }];

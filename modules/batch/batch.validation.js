@@ -164,6 +164,12 @@ export function validateBatchListQuery(req) {
     else out.district = q.district.trim().slice(0, 100);
   }
 
+  if (q.availableOnly !== undefined) {
+    if (q.availableOnly === "true") out.availableOnly = true;
+    else if (q.availableOnly === "false") out.availableOnly = false;
+    else errors.availableOnly = "availableOnly must be true or false.";
+  }
+
   const sortAliases = {
     "price-asc": "price_asc",
     "price-desc": "price_desc",
