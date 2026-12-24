@@ -13,11 +13,8 @@ import { Batch } from "../modules/batch/batch.model.js";
 import { Order } from "../modules/order/order.model.js";
 import { Payment } from "../modules/payment/payment.model.js";
 import {
-  SEED_EXISTING_USER_PROMOTION_CONFIRM,
   assertSeedSafety,
   buildSeedData,
-  canPromoteExistingDemoUser,
-  getMongoTargetInfo,
   getSeedCredentials,
   resolveSeedMongoConfig,
   summarizeSeedData,
@@ -27,9 +24,11 @@ function safeEmail(email) {
   return String(email).trim().toLowerCase();
 }
 
-async function ensureDemoUser(auth, spec, env = process.env) {
+export async function ensureDemoUser(auth, spec, env = process.env, deps = {}) {
+  const UserModel = deps.UserModel || User;
+  const warn = deps.warn || console.warn;
   const email = safeEmail(spec.email);
-  const existing = await User.findOne({ email }).select("_id email role isVerified name farmName");
+  const existing = await UserModel.findOne({ email }).select("_id email role isVerified name farmName");
 
   if (!existing) {
     // Create credentials/account records through BetterAuth (password format handled by BetterAuth).
@@ -54,7 +53,7 @@ async function ensureDemoUser(auth, spec, env = process.env) {
       throw new Error(`BetterAuth did not return a user id for ${spec.role} demo account.`);
     }
 
-    await User.updateOne(
+    await UserModel.updateOne(
       { _id: createdId },
       {
         $set: {
@@ -72,30 +71,33 @@ async function ensureDemoUser(auth, spec, env = process.env) {
     return { action: "created", email, role: spec.role };
   }
 
-  // Preserve existing user data. Never silently promote an existing account.
-  const update = {};
-  if (existing.role !== spec.role) update.role = spec.role;
-  if (Boolean(existing.isVerified) !== Boolean(spec.isVerified)) update.isVerified = spec.isVerified;
-  // Ensure operator farmName exists for batch ownership/demo consistency; do not overwrite other fields.
-  if (spec.farmName && !existing.farmName) update.farmName = spec.farmName;
-
-  if (Object.keys(update).length > 0) {
-    const protectedChanges = Object.keys(update).filter((k) => k === "role" || k === "isVerified");
-    if (protectedChanges.length > 0 && !canPromoteExistingDemoUser(env)) {
-      throw new Error(
-        `Refusing to modify existing account (${email}): would change ${protectedChanges.join(", ")}. ` +
-          `Set SEED_ALLOW_EXISTING_USER_PROMOTION=${SEED_EXISTING_USER_PROMOTION_CONFIRM} only for an intentional, disposable/demo target.`
-      );
-    }
-
-    await User.updateOne({ _id: existing._id }, { $set: update });
-    return { action: "updated", email, role: spec.role, changed: Object.keys(update) };
+  // Existing demo-email users are strictly read-only. Never modify or delete them.
+  const mismatches = [];
+  if (existing.role !== spec.role) {
+    mismatches.push(`role(existing=${existing.role}, expected=${spec.role})`);
+  }
+  if (Boolean(existing.isVerified) !== Boolean(spec.isVerified)) {
+    mismatches.push(
+      `isVerified(existing=${Boolean(existing.isVerified)}, expected=${Boolean(spec.isVerified)})`
+    );
+  }
+  if (spec.farmName && !existing.farmName) {
+    mismatches.push("farmName(existing=missing)");
   }
 
-  return { action: "existing", email, role: spec.role };
+  if (mismatches.length > 0) {
+    warn(
+      `[seed] Existing user ${email} differs from demo config (${mismatches.join(
+        ", "
+      )}); leaving existing user unchanged.`
+    );
+    return { action: "existing_mismatch", email, role: existing.role, mismatches };
+  }
+
+  return { action: "existing", email, role: existing.role };
 }
 
-async function upsertById(Model, doc) {
+export async function upsertById(Model, doc) {
   const { _id, ...rest } = doc;
   const result = await Model.updateOne(
     { _id },
