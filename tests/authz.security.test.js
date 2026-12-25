@@ -168,7 +168,7 @@ test('verifyOperatorAccount rejects non-operator roles', () => {
   }
 });
 
-test('dashboard read routes allow unverified operator but batch create route rejects (route-level middleware)', async () => {
+test('operator stats requires verified operator; unverified is rejected and verified can access (route-level middleware)', async () => {
   const express = (await import('express')).default;
   const { getOperatorStatsController } = await import('../modules/operator/operator.controller.js');
   const { createBatchController } = await import('../modules/batch/batch.controller.js');
@@ -185,9 +185,9 @@ test('dashboard read routes allow unverified operator but batch create route rej
   app.use(express.json());
   // Simulate authenticated unverified operator (as verifyToken would set)
   app.use((req, _res, next) => { req.user = { email: 'op@example.com', role: 'operator', isVerified: false, name: 'Op' }; next(); });
-  // Dashboard stats uses verifyOperatorAccount (read-only) — should allow
-  app.get('/api/operator/stats', verifyOperatorAccount, getOperatorStatsController);
-  // Batch create/update use verifyOperator (verified required) — should reject
+  // Challenge 2: operator stats requires verified operator
+  app.get('/api/operator/stats', verifyOperator, getOperatorStatsController);
+  // Batch create/update also require verified operator
   app.post('/api/batches', verifyOperator, createBatchController);
   app.patch('/api/batches/:id', verifyOperator, (req, res) => res.status(200).json({ success: true }));
   app.use((err, _req, res, _next) => res.status(err.statusCode || 500).json({ success: false, message: err.message }));
@@ -198,10 +198,10 @@ test('dashboard read routes allow unverified operator but batch create route rej
     const base = `http://127.0.0.1:${port}`;
 
     const statsRes = await fetch(`${base}/api/operator/stats`);
-    assert.equal(statsRes.status, 200);
+    assert.equal(statsRes.status, 403);
     const statsBody = await statsRes.json();
-    assert.equal(statsBody.success, true);
-    assert.equal(statsBody.data.stats.totalBatches, 0);
+    assert.equal(statsBody.success, false);
+    assert.match(String(statsBody.message || ''), /not verified/i);
 
     const createRes = await fetch(`${base}/api/batches`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     assert.equal(createRes.status, 403);
@@ -221,13 +221,45 @@ test('dashboard read routes allow unverified operator but batch create route rej
   }
 });
 
+test('verified operator can access operator dashboard stats route (route-level middleware)', async () => {
+  const express = (await import('express')).default;
+  const { getOperatorStatsController } = await import('../modules/operator/operator.controller.js');
+
+  // Stub DB calls used by stats controller/service
+  const { Batch } = await import('../modules/batch/batch.model.js');
+  const { Payment } = await import('../modules/payment/payment.model.js');
+  const origBatchAgg = Batch.aggregate;
+  const origPaymentAgg = Payment.aggregate;
+  Batch.aggregate = async () => [{ totalBatches: 2, openBatches: 1, totalKgSold: 50 }];
+  Payment.aggregate = async () => [{ totalRevenue: 1200 }];
+
+  const app = express();
+  app.use((req, _res, next) => { req.user = { email: 'op@example.com', role: 'operator', isVerified: true, name: 'Op' }; next(); });
+  app.get('/api/operator/stats', verifyOperator, getOperatorStatsController);
+  app.use((err, _req, res, _next) => res.status(err.statusCode || 500).json({ success: false, message: err.message }));
+
+  const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  try {
+    const { port } = server.address();
+    const res = await fetch(`http://127.0.0.1:${port}/api/operator/stats`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.success, true);
+    assert.equal(body.data.stats.totalBatches, 2);
+  } finally {
+    Batch.aggregate = origBatchAgg;
+    Payment.aggregate = origPaymentAgg;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('non-operator cannot access operator dashboard stats route (route-level middleware)', async () => {
   const express = (await import('express')).default;
   const { getOperatorStatsController } = await import('../modules/operator/operator.controller.js');
 
   const app = express();
   app.use((req, _res, next) => { req.user = { email: 'buyer@example.com', role: 'user', isVerified: false, name: 'Buyer' }; next(); });
-  app.get('/api/operator/stats', verifyOperatorAccount, getOperatorStatsController);
+  app.get('/api/operator/stats', verifyOperator, getOperatorStatsController);
   app.use((err, _req, res, _next) => res.status(err.statusCode || 500).json({ success: false, message: err.message }));
 
   const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
