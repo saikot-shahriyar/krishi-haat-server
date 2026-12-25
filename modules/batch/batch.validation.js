@@ -1,5 +1,6 @@
 import { AppError } from "../../utils/AppError.js";
 import { isPlainObject, isValidHttpUrl } from "../../utils/validation.js";
+import { isHarvestDateTodayOrPast } from "../../utils/harvestDate.js";
 
 const CROP_CATEGORIES = ["Fruit", "Vegetable", "Rice & Grain", "Fish", "Honey & Dairy", "Spice"];
 
@@ -79,6 +80,9 @@ export function validateCreateBatch(req) {
   if (image !== undefined && !isValidHttpUrl(image)) errors.image = "image must be a valid http(s) URL.";
   const district = asTrimmedString(body.district, "district", errors, { required: true, max: 100 });
   const harvestDate = asDate(body.harvestDate, "harvestDate", errors, { required: true });
+  if (harvestDate !== undefined && isHarvestDateTodayOrPast(harvestDate)) {
+    errors.harvestDate = "harvestDate must be a future date (Bangladesh calendar).";
+  }
   const totalKg = asPositiveNumber(body.totalKg, "totalKg", errors, { required: true, min: 1 });
   const pricePerKg = asPositiveNumber(body.pricePerKg, "pricePerKg", errors, { required: true, min: 1 });
   const minOrderKg = asPositiveNumber(body.minOrderKg, "minOrderKg", errors, { required: true, min: 1, integer: true });
@@ -120,7 +124,12 @@ export function validateUpdateBatch(req) {
     const v = asTrimmedString(body.district, "district", errors, { max: 100 }); if (v !== undefined) updates.district = v;
   }
   if (Object.prototype.hasOwnProperty.call(body, "harvestDate") && !errors.harvestDate) {
-    const v = asDate(body.harvestDate, "harvestDate", errors); if (v !== undefined) updates.harvestDate = v;
+    const v = asDate(body.harvestDate, "harvestDate", errors);
+    if (v !== undefined && isHarvestDateTodayOrPast(v)) {
+      errors.harvestDate = "harvestDate must be a future date (Bangladesh calendar).";
+    } else if (v !== undefined) {
+      updates.harvestDate = v;
+    }
   }
   if (Object.prototype.hasOwnProperty.call(body, "totalKg") && !errors.totalKg) {
     const v = asPositiveNumber(body.totalKg, "totalKg", errors, { min: 1 }); if (v !== undefined) updates.totalKg = v;

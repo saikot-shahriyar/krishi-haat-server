@@ -55,16 +55,23 @@ export async function updateMyProfile(authUser, updates) {
     throw new AppError(401, "Unauthorized: invalid or missing token.");
   }
 
-  const user = await User.findByIdAndUpdate(
-    userId,
-    { $set: updates },
-    {
-      new: true,
-      runValidators: true,
-      context: "query",
-      projection: SAFE_USER_FIELDS,
-    }
-  );
+  const $set = {};
+  const $unset = {};
+  for (const [key, value] of Object.entries(updates || {})) {
+    if (value === null) $unset[key] = "";
+    else $set[key] = value;
+  }
+
+  const updateDoc = {};
+  if (Object.keys($set).length > 0) updateDoc.$set = $set;
+  if (Object.keys($unset).length > 0) updateDoc.$unset = $unset;
+
+  const user = await User.findByIdAndUpdate(userId, updateDoc, {
+    new: true,
+    runValidators: true,
+    context: "query",
+    projection: SAFE_USER_FIELDS,
+  });
 
   if (!user) {
     throw new AppError(404, "User not found.");

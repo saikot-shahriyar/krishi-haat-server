@@ -62,20 +62,20 @@ export async function getAdminStats() {
 
 const BATCH_STATUSES = ["open", "dispatched", "delivered", "cancelled"];
 
-function parsePagination(query, defaultLimit = 10) {
+function parsePagination(query, defaultLimit = 9) {
   const pageRaw = query.page === undefined ? 1 : Number.parseInt(String(query.page), 10);
   const limitRaw = query.limit === undefined ? defaultLimit : Number.parseInt(String(query.limit), 10);
   if (!Number.isInteger(pageRaw) || pageRaw < 1) {
     throw new AppError(400, "Validation failed.", { page: "page must be a positive integer." });
   }
-  if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 50) {
-    throw new AppError(400, "Validation failed.", { limit: "limit must be an integer between 1 and 50." });
+  if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 100) {
+    throw new AppError(400, "Validation failed.", { limit: "limit must be an integer between 1 and 100." });
   }
   return { page: pageRaw, limit: limitRaw };
 }
 
 export async function listAdminBatches(query = {}) {
-  const { page, limit } = parsePagination(query, 10);
+  const { page, limit } = parsePagination(query, 9);
   const filter = {};
 
   if (query.status !== undefined && query.status !== "") {
@@ -104,7 +104,7 @@ export async function listAdminBatches(query = {}) {
 const PAYMENT_STATUSES = ["VALID", "FAILED", "CANCELLED"];
 
 export async function listAdminPayments(query = {}) {
-  const { page, limit } = parsePagination(query, 10);
+  const { page, limit } = parsePagination(query, 9);
   const filter = {};
 
   if (query.status !== undefined && query.status !== "") {
@@ -138,7 +138,7 @@ export async function listAdminPayments(query = {}) {
 const USER_ROLES = ["user", "operator", "admin"];
 
 export async function listAdminUsers(query = {}) {
-  const { page, limit } = parsePagination(query, 10);
+  const { page, limit } = parsePagination(query, 9);
   const filter = {};
 
   if (query.role !== undefined && query.role !== "") {

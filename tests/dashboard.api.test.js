@@ -65,11 +65,13 @@ test('operator stats and my batches are scoped to authenticated operator', async
   assert.deepEqual(paymentMatch, { operatorEmail: 'op@example.com', status: 'VALID' });
   assert.equal(stats.totalRevenue, 5000);
 
-  Batch.find = (filter) => { batchFilter = filter; return { sort() { return { skip() { return { limit() { return Promise.resolve([{ _id: 'b1' }]); } }; } }; } }; };
+  Batch.find = (filter) => { batchFilter = filter; return { sort() { return { skip() { return { limit() { return { lean() { return Promise.resolve([{ _id: 'b1' }]); } }; } }; } }; } }; };
   Batch.countDocuments = async () => 1;
+  Order.aggregate = async () => [{ _id: 'b1', count: 3 }];
   const mine = await getMyBatches({ email: 'op@example.com' }, { status: 'open' });
   assert.deepEqual(batchFilter, { operatorEmail: 'op@example.com', status: 'open' });
   assert.equal(mine.total, 1);
+  assert.equal(mine.batches[0].confirmedOrdersCount, 3);
 });
 
 test('batch orders returns summary and enforces ownership', async () => {

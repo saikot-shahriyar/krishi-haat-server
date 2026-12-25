@@ -21,23 +21,35 @@ const FIELD_LIMITS = {
   farmName: 120,
 };
 
-function validateOptionalString(value, field, errors) {
-  if (value === undefined) return undefined;
+const CLEARABLE_FIELDS = new Set(["image", "phone", "district", "address", "farmName"]);
+
+function normalizeProfileField(value, field, errors) {
+  if (value === undefined) return { present: false };
+  if (value === null) {
+    if (field === "name") {
+      errors[field] = `${field} cannot be empty.`;
+      return { present: true, value: undefined };
+    }
+    return { present: true, value: null, clear: true };
+  }
   if (typeof value !== "string") {
     errors[field] = `${field} must be a string.`;
-    return undefined;
+    return { present: true, value: undefined };
   }
   const trimmed = value.trim();
   if (!trimmed) {
+    if (CLEARABLE_FIELDS.has(field)) {
+      return { present: true, value: null, clear: true };
+    }
     errors[field] = `${field} cannot be empty.`;
-    return undefined;
+    return { present: true, value: undefined };
   }
   const max = FIELD_LIMITS[field];
   if (max && trimmed.length > max) {
     errors[field] = `${field} must be at most ${max} characters.`;
-    return undefined;
+    return { present: true, value: undefined };
   }
-  return trimmed;
+  return { present: true, value: trimmed };
 }
 
 export function validateUpdateMe(req) {
@@ -63,13 +75,12 @@ export function validateUpdateMe(req) {
 
   for (const field of ["name", "image", "phone", "district", "address", "farmName"]) {
     if (Object.prototype.hasOwnProperty.call(body, field) && !errors[field]) {
-      const value = validateOptionalString(body[field], field, errors);
-      if (value !== undefined) {
-        if (field === "image" && !isValidHttpUrl(value)) {
-          errors.image = "image must be a valid http(s) URL.";
-        } else {
-          updates[field] = value;
-        }
+      const normalized = normalizeProfileField(body[field], field, errors);
+      if (!normalized.present || normalized.value === undefined) continue;
+      if (field === "image" && normalized.value !== null && !isValidHttpUrl(normalized.value)) {
+        errors.image = "image must be a valid http(s) URL.";
+      } else {
+        updates[field] = normalized.value;
       }
     }
   }

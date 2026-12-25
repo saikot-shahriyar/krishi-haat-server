@@ -65,4 +65,11 @@ export function isHarvestDatePassed(harvestDate, now = new Date()) {
   return harvestDay < todayDhaka;
 }
 
+export function isHarvestDateTodayOrPast(harvestDate, now = new Date()) {
+  const harvestDay = normalizeHarvestDateString(harvestDate);
+  if (!harvestDay) return false;
+  const todayDhaka = getDhakaTodayDateString(now);
+  return harvestDay <= todayDhaka;
+}
+
 export { DHAKA_TIME_ZONE };
