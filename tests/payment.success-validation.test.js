@@ -332,3 +332,133 @@ test('concurrent valid Success vs invalid (mismatched val_id) Success: valid win
   assert.ok(good.order.status === 'confirmed' || bad.order.status === 'confirmed');
 });
 
+
+
+test('terminal failure on already-failed order: records verified terminal record without changing state', async () => {
+  orderState.status = 'failed';
+  orderState.paymentStatus = 'unpaid';
+  validationResponse = {
+    status: 'FAILED', tran_id: orderState.tranId, val_id: 'VAL123',
+    amount: String(orderState.totalAmount), currency: 'BDT', card_type: 'VISA',
+  };
+
+  const result = await handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'VAL123' });
+
+  assert.equal(result.verified, true);
+  assert.equal(orderState.status, 'failed');
+  assert.equal(orderState.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.filter((p) => p.status === 'FAILED').length, 1);
+  assert.equal(paymentRecords.filter((p) => p.status === 'VALID').length, 0);
+});
+
+test('duplicate terminal failure callbacks on failed/unpaid order are idempotent (no duplicate records)', async () => {
+  orderState.status = 'failed';
+  orderState.paymentStatus = 'unpaid';
+  validationResponse = {
+    status: 'FAILED', tran_id: orderState.tranId, val_id: 'VAL123',
+    amount: String(orderState.totalAmount), currency: 'BDT', card_type: 'VISA',
+  };
+
+  await handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'VAL123' });
+  await handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'VAL123' });
+
+  assert.equal(orderState.status, 'failed');
+  assert.equal(orderState.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.filter((p) => p.status === 'FAILED').length, 1);
+  assert.equal(paymentRecords.filter((p) => p.status === 'VALID').length, 0);
+});
+
+test('concurrent terminal failure vs valid success: no misleading terminal record when success confirms', async () => {
+  // Order is already failed/unpaid with no terminal record (e.g. prior ambiguous callback path).
+  orderState.status = 'failed';
+  orderState.paymentStatus = 'unpaid';
+  batchState.availableKg = 10;
+
+  let failValidationCalls = 0;
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('validationserverAPI.php')) {
+      const requestedValId = new URL(urlStr).searchParams.get('val_id');
+      if (requestedValId === 'VAL-GOOD') {
+        return { ok: true, async text() { return JSON.stringify({ status: 'VALID', tran_id: orderState.tranId, val_id: 'VAL-GOOD', amount: String(orderState.totalAmount), currency: 'BDT', card_type: 'VISA' }); } };
+      }
+      // Terminal failure validation for same tran.
+      failValidationCalls += 1;
+      return { ok: true, async text() { return JSON.stringify({ status: 'FAILED', tran_id: orderState.tranId, val_id: 'VAL-FAIL', amount: String(orderState.totalAmount), currency: 'BDT', card_type: 'VISA' }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  // Force a race: when terminal-failure path tries its failed/unpaid guard update,
+  // simulate that a concurrent valid success already confirmed the order.
+  const realUpdateOne = Order.updateOne;
+  let guardIntercepted = false;
+  Order.updateOne = async (filter, update, options) => {
+    // Intercept the no-op guard from terminal-failure failed/unpaid branch:
+    // same-status failed/unpaid set with no $or pending transition.
+    const isGuard =
+      filter?.status === 'failed' &&
+      filter?.paymentStatus === 'unpaid' &&
+      update?.$set?.status === 'failed' &&
+      update?.$set?.paymentStatus === 'unpaid' &&
+      !filter.$or;
+    if (isGuard && !guardIntercepted) {
+      guardIntercepted = true;
+      // Simulate concurrent valid success having confirmed already.
+      orderState.status = 'confirmed';
+      orderState.paymentStatus = 'paid';
+      return { modifiedCount: 0, matchedCount: 0 };
+    }
+    return realUpdateOne(filter, update, options);
+  };
+
+  const [failResult] = await Promise.all([
+    handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'VAL-FAIL' }),
+  ]);
+
+  // The terminal failure callback must not create a misleading terminal record.
+  assert.equal(orderState.status, 'confirmed');
+  assert.equal(orderState.paymentStatus, 'paid');
+  assert.equal(paymentRecords.filter((p) => p.status === 'FAILED').length, 0);
+  assert.equal(paymentRecords.filter((p) => p.status === 'CANCELLED').length, 0);
+  assert.equal(failResult.order.status, 'confirmed');
+});
+
+
+test('concurrent terminal-failure callback and valid-success callback: valid success wins safely', async () => {
+  // failed/unpaid order is confirmable by a genuine validated success.
+  orderState.status = 'failed';
+  orderState.paymentStatus = 'unpaid';
+  batchState.availableKg = 10;
+
+  let releaseFailValidation;
+  const failValidationGate = new Promise((resolve) => { releaseFailValidation = resolve; });
+
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('validationserverAPI.php')) {
+      const requestedValId = new URL(urlStr).searchParams.get('val_id');
+      if (requestedValId === 'VAL-GOOD') {
+        return { ok: true, async text() { return JSON.stringify({ status: 'VALID', tran_id: orderState.tranId, val_id: 'VAL-GOOD', amount: String(orderState.totalAmount), currency: 'BDT', card_type: 'VISA' }); } };
+      }
+      // Delay terminal-failure validation so valid success can confirm first.
+      await failValidationGate;
+      return { ok: true, async text() { return JSON.stringify({ status: 'FAILED', tran_id: orderState.tranId, val_id: 'VAL-FAIL', amount: String(orderState.totalAmount), currency: 'BDT', card_type: 'VISA' }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  const failPromise = handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'VAL-FAIL' });
+  const goodPromise = handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'VAL-GOOD' });
+  // Let valid success complete, then release terminal failure callback.
+  await goodPromise;
+  releaseFailValidation();
+  await failPromise;
+
+  assert.equal(orderState.status, 'confirmed');
+  assert.equal(orderState.paymentStatus, 'paid');
+  assert.equal(batchState.availableKg, 0);
+  assert.equal(paymentRecords.filter((p) => p.status === 'VALID').length, 1);
+  assert.equal(paymentRecords.filter((p) => p.status === 'FAILED').length, 0);
+  assert.equal(paymentRecords.filter((p) => p.status === 'CANCELLED').length, 0);
+});

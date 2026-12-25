@@ -536,6 +536,27 @@ export async function handlePaymentSuccess(payloadBody) {
       }
 
       if (freshOrder.status === "failed" && freshOrder.paymentStatus === "unpaid") {
+        // Guard: only record a terminal outcome when the order is STILL
+        // failed/unpaid in this transaction. This prevents a stale snapshot from
+        // inserting a misleading terminal record after a concurrent valid success
+        // confirms the order (which would leave both VALID and FAILED/CANCELLED).
+        const guard = await Order.updateOne(
+          { _id: freshOrder._id, status: "failed", paymentStatus: "unpaid", tranId: freshOrder.tranId },
+          { $set: { status: "failed", paymentStatus: "unpaid" } },
+          { session }
+        );
+        const stillFailedUnpaid = (guard.matchedCount ?? guard.modifiedCount ?? 0) > 0;
+        if (!stillFailedUnpaid) {
+          const racedOrder = await Order.findById(freshOrder._id).session(session);
+          if (racedOrder?.status === "confirmed" && racedOrder?.paymentStatus === "paid") {
+            return { type: "already_confirmed", order: racedOrder };
+          }
+          if (racedOrder?.paymentStatus === "refund_pending") {
+            return { type: "refund_pending", order: racedOrder };
+          }
+          return { type: "not_payable", order: racedOrder || freshOrder };
+        }
+
         const { payment } = await ensurePaymentRecord({
           order: freshOrder,
           tranId: freshOrder.tranId,
@@ -1032,7 +1053,25 @@ async function handleTerminalCallback(payloadBody, config) {
 
     if (freshOrder.status === "failed" && freshOrder.paymentStatus === "unpaid") {
       // Reconciliation: order is already failed/unpaid but may be missing a terminal record.
-      // Not misleading (order is not paid/refund_pending). Use gateway-verified status.
+      // Guard against stale snapshots so a concurrent valid success cannot leave a misleading
+      // terminal record alongside a confirmed/paid order.
+      const guard = await Order.updateOne(
+        { _id: freshOrder._id, status: "failed", paymentStatus: "unpaid", tranId: freshOrder.tranId },
+        { $set: { status: "failed", paymentStatus: "unpaid" } },
+        { session }
+      );
+      const stillFailedUnpaid = (guard.matchedCount ?? guard.modifiedCount ?? 0) > 0;
+      if (!stillFailedUnpaid) {
+        const racedOrder = await Order.findById(freshOrder._id).session(session);
+        if (racedOrder?.status === "confirmed" && racedOrder?.paymentStatus === "paid") {
+          return { type: "already_confirmed", order: racedOrder };
+        }
+        if (racedOrder?.paymentStatus === "refund_pending") {
+          return { type: "refund_pending", order: racedOrder };
+        }
+        return { type: "not_payable", order: racedOrder || freshOrder };
+      }
+
       const { payment } = await ensurePaymentRecord({
         order: freshOrder,
         tranId: freshOrder.tranId,
