@@ -320,6 +320,7 @@ test('10) unsupported transaction environment fails safely with no partial mutat
 });
 
 test('11) invalid val_id/amount/tran mismatch are rejected safely', async () => {
+  // Amount mismatch: untrusted/mismatched validation must not mutate state.
   global.fetch = async () => ({
     ok: true,
     async text() {
@@ -328,9 +329,13 @@ test('11) invalid val_id/amount/tran mismatch are rejected safely', async () => 
   });
   const mismatch = await handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'VAL123', amount: '999', currency: 'BDT' });
   assert.equal(mismatch.paymentValid, false);
-  assert.equal(orderState.status, 'failed');
+  assert.equal(mismatch.ignored, true);
+  assert.equal(orderState.status, 'pending');
+  assert.equal(orderState.paymentStatus, 'unpaid');
   assert.equal(batchState.availableKg, 10);
+  assert.equal(paymentRecords.length, 0);
 
+  // tran_id mismatch: untrusted callback must not mutate state.
   orderState.status = 'pending';
   orderState.paymentStatus = 'unpaid';
   global.fetch = async () => ({
@@ -341,8 +346,14 @@ test('11) invalid val_id/amount/tran mismatch are rejected safely', async () => 
   });
   const tranMismatch = await handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'VAL123', amount: '1050', currency: 'BDT' });
   assert.equal(tranMismatch.paymentValid, false);
+  assert.equal(tranMismatch.ignored, true);
+  assert.equal(orderState.status, 'pending');
+  assert.equal(orderState.paymentStatus, 'unpaid');
   assert.equal(batchState.availableKg, 10);
+  assert.equal(paymentRecords.length, 0);
 
+  // Authoritative gateway-verified terminal FAILED for matching tran/val/amount/BDT:
+  // may be recorded atomically as a legitimate terminal failure.
   orderState.status = 'pending';
   orderState.paymentStatus = 'unpaid';
   global.fetch = async () => ({
@@ -353,8 +364,11 @@ test('11) invalid val_id/amount/tran mismatch are rejected safely', async () => 
   });
   const invalid = await handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'BAD', amount: '1050', currency: 'BDT' });
   assert.equal(invalid.paymentValid, false);
+  assert.equal(invalid.verified, true);
   assert.equal(orderState.status, 'failed');
+  assert.equal(orderState.paymentStatus, 'unpaid');
   assert.equal(batchState.availableKg, 10);
+  assert.equal(paymentRecords.filter((p) => p.status === 'FAILED').length, 1);
 });
 
 test('12) missing amount/currency or missing/mismatched val_id are rejected safely', async () => {
@@ -377,6 +391,7 @@ test('12) missing amount/currency or missing/mismatched val_id are rejected safe
     orderState.status = 'pending';
     orderState.paymentStatus = 'unpaid';
     batchState.availableKg = 10;
+    paymentRecords.length = 0;
     // remove undefined keys so they are truly missing
     const payload = { ...c.response };
     Object.keys(payload).forEach((k) => payload[k] === undefined && delete payload[k]);
@@ -384,10 +399,11 @@ test('12) missing amount/currency or missing/mismatched val_id are rejected safe
 
     const result = await handlePaymentSuccess({ tran_id: orderState.tranId, val_id: 'VAL123', amount: '1050', currency: 'BDT' });
     assert.equal(result.paymentValid, false, c.name + ': should be invalid');
-    assert.equal(orderState.status, 'failed', c.name + ': order should fail safely');
-    assert.equal(orderState.paymentStatus, 'unpaid', c.name + ': payment should remain unpaid');
+    assert.equal(result.ignored, true, c.name + ': untrusted/mismatched callback must be ignored');
+    assert.equal(orderState.status, 'pending', c.name + ': order must remain unchanged');
+    assert.equal(orderState.paymentStatus, 'unpaid', c.name + ': payment status must remain unchanged');
     assert.equal(batchState.availableKg, 10, c.name + ': stock must not be deducted');
-    assert.equal(paymentRecords.filter((p) => p.status === 'VALID').length, 0, c.name + ': no VALID payment');
+    assert.equal(paymentRecords.length, 0, c.name + ': no payment record must be created');
   }
 });
 
@@ -587,7 +603,7 @@ test('23) gateway query API failure does not mutate order or create record', asy
   assert.equal(paymentRecords.length, 0);
 });
 
-test('24) invalid success validation persists server amount/BDT only (no callback amount/currency/valId)', async () => {
+test('24) mismatched/forged success validation does not mutate order or persist any payment record', async () => {
   global.fetch = async () => ({
     ok: true,
     async text() {
@@ -611,15 +627,10 @@ test('24) invalid success validation persists server amount/BDT only (no callbac
   });
 
   assert.equal(result.paymentValid, false);
-  assert.equal(orderState.status, 'failed');
+  assert.equal(result.ignored, true);
+  assert.equal(orderState.status, 'pending');
   assert.equal(orderState.paymentStatus, 'unpaid');
-  const failed = paymentRecords.find((p) => p.status === 'FAILED');
-  assert.ok(failed, 'FAILED record should exist');
-  assert.equal(failed.amount, 1050);
-  assert.equal(failed.currency, 'BDT');
-  // Gateway-verified metadata is allowed; callback-forged values must not be persisted.
-  assert.equal(failed.valId, 'OTHER_VAL_FROM_GATEWAY');
-  assert.equal(failed.cardType, 'MASTERCARD');
+  assert.equal(paymentRecords.length, 0);
   assert.equal(batchState.availableKg, 10);
 });
 

@@ -198,44 +198,67 @@ async function validateWithSslCommerz(valId, tranId, expectedAmount) {
     throw new AppError(502, "Payment validation request failed.");
   }
 
-  const status = String(data?.status || "").toUpperCase();
-  const validStatuses = new Set(["VALID", "VALIDATED"]);
-  if (!validStatuses.has(status)) {
-    return { valid: false, data, reason: `Payment is not valid (status: ${data?.status || "unknown"}).` };
-  }
+  const status = String(data?.status || "").trim().toUpperCase();
 
+  // Never trust callback data for state mutation. Only treat the gateway
+  // validation as authoritative for this order when the response matches the
+  // requested val_id + tran_id and the server-side order amount/currency (BDT).
   if (String(data?.tran_id || "") !== String(tranId)) {
-    return { valid: false, data, reason: "Transaction ID mismatch." };
+    return { valid: false, trustedMatch: false, data, reason: "Transaction ID mismatch." };
   }
 
   const responseValId = data?.val_id;
   if (typeof responseValId !== "string" || !responseValId.trim()) {
-    return { valid: false, data, reason: "Validation ID missing from gateway response." };
+    return { valid: false, trustedMatch: false, data, reason: "Validation ID missing from gateway response." };
   }
   if (responseValId.trim() !== String(valId)) {
-    return { valid: false, data, reason: "Validation ID mismatch." };
+    return { valid: false, trustedMatch: false, data, reason: "Validation ID mismatch." };
   }
 
   const hasAmount = data?.amount !== undefined && data?.amount !== null && data?.amount !== "";
   const hasCurrencyAmount = data?.currency_amount !== undefined && data?.currency_amount !== null && data?.currency_amount !== "";
   if (!hasAmount && !hasCurrencyAmount) {
-    return { valid: false, data, reason: "Payment amount missing from gateway response." };
+    return { valid: false, trustedMatch: false, data, reason: "Payment amount missing from gateway response." };
   }
   const validatedAmount = hasAmount ? data.amount : data.currency_amount;
   const numericAmount = Number(validatedAmount);
   if (!Number.isFinite(numericAmount) || !amountsMatch(numericAmount, expectedAmount)) {
-    return { valid: false, data, reason: "Payment amount mismatch." };
+    return { valid: false, trustedMatch: false, data, reason: "Payment amount mismatch." };
   }
 
   if (typeof data?.currency !== "string" || !data.currency.trim()) {
-    return { valid: false, data, reason: "Payment currency missing from gateway response." };
+    return { valid: false, trustedMatch: false, data, reason: "Payment currency missing from gateway response." };
   }
   const currency = data.currency.trim().toUpperCase();
   if (currency !== "BDT") {
-    return { valid: false, data, reason: "Payment currency mismatch." };
+    return { valid: false, trustedMatch: false, data, reason: "Payment currency mismatch." };
   }
 
-  return { valid: true, data };
+  const validStatuses = new Set(["VALID", "VALIDATED"]);
+  if (validStatuses.has(status)) {
+    return { valid: true, trustedMatch: true, data };
+  }
+
+  // Only a verified, matching, terminal non-success status may be recorded as
+  // a failed/cancelled attempt. Unknown/ambiguous statuses are not trusted.
+  const terminalFailureStatuses = new Set(["FAILED", "CANCELLED", "EXPIRED", "UNATTEMPTED"]);
+  if (terminalFailureStatuses.has(status)) {
+    return {
+      valid: false,
+      trustedMatch: true,
+      trustedTerminalFailure: true,
+      data,
+      reason: `Payment is not valid (status: ${data?.status || "unknown"}).`,
+    };
+  }
+
+  return {
+    valid: false,
+    trustedMatch: true,
+    trustedTerminalFailure: false,
+    data,
+    reason: `Payment is not valid (status: ${data?.status || "unknown"}).`,
+  };
 }
 
 function extractCallbackPayload(body) {
@@ -406,40 +429,179 @@ export async function handlePaymentSuccess(payloadBody) {
   // Never trust callback POST data alone: validate with SSLCommerz first.
   const validation = await validateWithSslCommerz(payload.valId, order.tranId, order.totalAmount);
   if (!validation.valid) {
-    // Persist server-side amount/currency. Do not trust callback amount/currency.
-    // Use only gateway-verified metadata where available.
+    // Untrusted/mismatched/ambiguous validation result: do NOT mutate the order
+    // and do NOT create a payment record. This prevents forged or mismatched
+    // success callbacks from interfering with a genuine payment attempt.
+    if (!validation.trustedTerminalFailure) {
+      const safeOrder = await Order.findById(order._id);
+      return {
+        alreadyProcessed: Boolean(
+          safeOrder &&
+          ((safeOrder.status === "confirmed" && safeOrder.paymentStatus === "paid") ||
+            (safeOrder.status === "cancelled" && safeOrder.paymentStatus === "refund_pending") ||
+            (safeOrder.status === "failed" && safeOrder.paymentStatus === "unpaid"))
+        ),
+        ignored: true,
+        verified: false,
+        paymentValid: false,
+        reason: validation.reason,
+        order: safeOrder || order,
+        redirectUrl: getFrontendResultUrl("fail", {
+          tranId: order.tranId,
+          orderId: String(order._id),
+          reason: "unverified_callback",
+        }),
+      };
+    }
+
+    // Authoritative SSLCommerz validation confirms this val_id/tran_id matches
+    // the server-side order amount+BDT and is genuinely terminal non-success.
+    // Record the terminal outcome atomically and only when the order is still
+    // payable; never overwrite confirmed/paid or refund_pending states.
     const gatewayValId = typeof validation.data?.val_id === "string" && validation.data.val_id.trim()
       ? validation.data.val_id.trim()
       : undefined;
     const gatewayCardType = typeof validation.data?.card_type === "string" && validation.data.card_type.trim()
       ? validation.data.card_type
       : undefined;
-    await ensurePaymentRecord({
-      order,
-      tranId: order.tranId,
-      valId: gatewayValId,
-      amount: order.totalAmount,
-      currency: "BDT",
-      status: "FAILED",
-      cardType: gatewayCardType,
+    const terminalStatus = String(validation.data?.status || "").trim().toUpperCase();
+    const recordStatus = gatewayStatusToPaymentRecordStatus(terminalStatus);
+    if (recordStatus !== "FAILED" && recordStatus !== "CANCELLED") {
+      const safeOrder = await Order.findById(order._id);
+      return {
+        alreadyProcessed: false,
+        ignored: true,
+        verified: false,
+        paymentValid: false,
+        reason: validation.reason,
+        order: safeOrder || order,
+        redirectUrl: getFrontendResultUrl("fail", {
+          tranId: order.tranId,
+          orderId: String(order._id),
+          reason: "unverified_callback",
+        }),
+      };
+    }
+
+    const outcome = await runInTransaction(async (session) => {
+      const freshOrder = await Order.findOne({ _id: order._id }).session(session);
+      if (!freshOrder) {
+        throw new AppError(404, "Order not found for this transaction.");
+      }
+
+      if (freshOrder.status === "confirmed" && freshOrder.paymentStatus === "paid") {
+        return { type: "already_confirmed", order: freshOrder };
+      }
+
+      if (freshOrder.paymentStatus === "refund_pending") {
+        return { type: "refund_pending", order: freshOrder };
+      }
+
+      if (freshOrder.status === "pending" && freshOrder.paymentStatus === "unpaid") {
+        const updateResult = await Order.updateOne(
+          { _id: freshOrder._id, status: "pending", paymentStatus: "unpaid", tranId: freshOrder.tranId },
+          { $set: { status: "failed", paymentStatus: "unpaid" } },
+          { session }
+        );
+
+        if (updateResult.modifiedCount === 1) {
+          const { payment } = await ensurePaymentRecord({
+            order: freshOrder,
+            tranId: freshOrder.tranId,
+            valId: gatewayValId,
+            amount: freshOrder.totalAmount,
+            currency: "BDT",
+            status: recordStatus,
+            cardType: gatewayCardType,
+            session,
+          });
+          const updatedOrder = await Order.findById(freshOrder._id).session(session);
+          return { type: "terminal_recorded", order: updatedOrder || { ...freshOrder, status: "failed", paymentStatus: "unpaid" }, payment, recordStatus };
+        }
+
+        const racedOrder = await Order.findById(freshOrder._id).session(session);
+        if (racedOrder?.status === "confirmed" && racedOrder?.paymentStatus === "paid") {
+          return { type: "already_confirmed", order: racedOrder };
+        }
+        if (racedOrder?.paymentStatus === "refund_pending") {
+          return { type: "refund_pending", order: racedOrder };
+        }
+        if (racedOrder?.status === "failed" && racedOrder?.paymentStatus === "unpaid") {
+          const existingFailed = await Payment.findOne({ tranId: racedOrder.tranId, status: "FAILED" }).session(session);
+          const existingCancelled = existingFailed ? null : await Payment.findOne({ tranId: racedOrder.tranId, status: "CANCELLED" }).session(session);
+          const existingTerminal = existingFailed || existingCancelled;
+          return { type: "already_failed", order: racedOrder, payment: existingTerminal, recordStatus: existingTerminal?.status };
+        }
+        return { type: "not_payable", order: racedOrder || freshOrder };
+      }
+
+      if (freshOrder.status === "failed" && freshOrder.paymentStatus === "unpaid") {
+        const { payment } = await ensurePaymentRecord({
+          order: freshOrder,
+          tranId: freshOrder.tranId,
+          valId: gatewayValId,
+          amount: freshOrder.totalAmount,
+          currency: "BDT",
+          status: recordStatus,
+          cardType: gatewayCardType,
+          session,
+        });
+        return { type: "already_failed", order: freshOrder, payment, recordStatus };
+      }
+
+      return { type: "not_payable", order: freshOrder };
     });
 
-    // Mark as failed only when still in a payable state (pending/failed + unpaid).
-    await Order.updateOne(
-      { _id: order._id, status: { $in: ["pending", "failed"] }, paymentStatus: "unpaid" },
-      { $set: { status: "failed", paymentStatus: "unpaid" } }
-    );
-    const failedOrder = await Order.findById(order._id);
+    if (outcome.type === "already_confirmed") {
+      return {
+        alreadyProcessed: true,
+        verified: true,
+        paymentValid: false,
+        reason: validation.reason,
+        order: outcome.order,
+        redirectUrl: getFrontendResultUrl("success", { tranId: outcome.order.tranId, orderId: String(outcome.order._id) }),
+      };
+    }
+    if (outcome.type === "refund_pending") {
+      return {
+        alreadyProcessed: true,
+        verified: true,
+        paymentValid: false,
+        reason: validation.reason,
+        order: outcome.order,
+        redirectUrl: getFrontendResultUrl("fail", { tranId: outcome.order.tranId, orderId: String(outcome.order._id), reason: "refund_pending" }),
+      };
+    }
+    if (outcome.type === "terminal_recorded") {
+      return {
+        alreadyProcessed: false,
+        verified: true,
+        paymentValid: false,
+        reason: validation.reason,
+        order: outcome.order,
+        paymentStatusRecorded: outcome.recordStatus,
+        redirectUrl: getFrontendResultUrl("fail", { tranId: order.tranId, orderId: String(order._id), reason: "validation_failed" }),
+      };
+    }
+    if (outcome.type === "already_failed") {
+      return {
+        alreadyProcessed: true,
+        verified: true,
+        paymentValid: false,
+        reason: validation.reason,
+        order: outcome.order,
+        paymentStatusRecorded: outcome.recordStatus,
+        redirectUrl: getFrontendResultUrl("fail", { tranId: order.tranId, orderId: String(order._id), reason: "validation_failed" }),
+      };
+    }
+
     return {
-      alreadyProcessed: false,
-      order: failedOrder,
+      alreadyProcessed: true,
+      verified: true,
       paymentValid: false,
       reason: validation.reason,
-      redirectUrl: getFrontendResultUrl("fail", {
-        tranId: order.tranId,
-        orderId: String(order._id),
-        reason: "validation_failed",
-      }),
+      order: outcome.order,
+      redirectUrl: getFrontendResultUrl("fail", { tranId: order.tranId, orderId: String(order._id), reason: "order_not_payable" }),
     };
   }
 
