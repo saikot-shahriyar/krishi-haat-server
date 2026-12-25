@@ -406,14 +406,22 @@ export async function handlePaymentSuccess(payloadBody) {
   // Never trust callback POST data alone: validate with SSLCommerz first.
   const validation = await validateWithSslCommerz(payload.valId, order.tranId, order.totalAmount);
   if (!validation.valid) {
+    // Persist server-side amount/currency. Do not trust callback amount/currency.
+    // Use only gateway-verified metadata where available.
+    const gatewayValId = typeof validation.data?.val_id === "string" && validation.data.val_id.trim()
+      ? validation.data.val_id.trim()
+      : undefined;
+    const gatewayCardType = typeof validation.data?.card_type === "string" && validation.data.card_type.trim()
+      ? validation.data.card_type
+      : undefined;
     await ensurePaymentRecord({
       order,
       tranId: order.tranId,
-      valId: payload.valId,
-      amount: payload.amount ?? order.totalAmount,
-      currency: payload.currency || "BDT",
+      valId: gatewayValId,
+      amount: order.totalAmount,
+      currency: "BDT",
       status: "FAILED",
-      cardType: payload.cardType || validation.data?.card_type,
+      cardType: gatewayCardType,
     });
 
     // Mark as failed only when still in a payable state (pending/failed + unpaid).
@@ -649,6 +657,15 @@ function elementCurrencyMatchesExpected(el) {
   return normalized === "BDT";
 }
 
+function gatewayStatusToPaymentRecordStatus(gatewayStatus) {
+  const s = String(gatewayStatus || "").trim().toUpperCase();
+  if (s === "FAILED") return "FAILED";
+  // CANCELLED is the only other terminal non-success status in our schema.
+  // EXPIRED/UNATTEMPTED are gateway terminal states that map to CANCELLED record status.
+  if (s === "CANCELLED" || s === "EXPIRED" || s === "UNATTEMPTED") return "CANCELLED";
+  return null;
+}
+
 async function verifyFailOrCancelWithGateway({ tranId, order, expectedStatuses }) {
   // Official server-side verification: Transaction Query by tran_id.
   // We never trust callback POST fields for state mutation.
@@ -691,7 +708,8 @@ async function verifyFailOrCancelWithGateway({ tranId, order, expectedStatuses }
   return { verified: true, data, element: matched.el, status: matched.status };
 }
 
-export async function handlePaymentFail(payloadBody) {
+async function handleTerminalCallback(payloadBody, config) {
+  const { expectedGatewayStatuses, redirectType, processedReason } = config;
   const payload = extractCallbackPayload(payloadBody);
   if (!payload.tranId) throw new AppError(400, "Missing transaction ID.");
 
@@ -715,26 +733,29 @@ export async function handlePaymentFail(payloadBody) {
     };
   }
 
-  // If already marked failed/unpaid, treat as already processed without
-  // mutating again. Do not create records from an unverified callback.
+  // If already marked failed/unpaid and any terminal payment record exists for
+  // this tranId, treat as already processed (idempotent). Do not mutate or
+  // create records from an unverified callback.
   if (order.status === "failed" && order.paymentStatus === "unpaid") {
     const existingFailed = await Payment.findOne({ tranId: order.tranId, status: "FAILED" });
-    if (existingFailed) {
+    const existingCancelled = existingFailed ? null : await Payment.findOne({ tranId: order.tranId, status: "CANCELLED" });
+    const existingTerminal = existingFailed || existingCancelled;
+    if (existingTerminal) {
       return {
         alreadyProcessed: true,
         order,
-        redirectUrl: getFrontendResultUrl("fail", { tranId: order.tranId, orderId: String(order._id), reason: "payment_failed" }),
+        redirectUrl: getFrontendResultUrl(redirectType, { tranId: order.tranId, orderId: String(order._id), reason: processedReason }),
       };
     }
     // Fall through to gateway verification to safely reconcile missing record.
   }
 
   // Verify with SSLCommerz Transaction Query API (server-side, credentialed).
-  // Do NOT trust callback amount/currency/val_id/card_type for mutation.
+  // Do NOT trust callback amount/currency/val_id/card_type/status for mutation.
   const verification = await verifyFailOrCancelWithGateway({
     tranId: order.tranId,
-    order: order,
-    expectedStatuses: ["FAILED", "CANCELLED"],
+    order,
+    expectedStatuses: expectedGatewayStatuses,
   });
 
   if (verification.gatewaySaysPaid) {
@@ -761,7 +782,7 @@ export async function handlePaymentFail(payloadBody) {
       ignored: true,
       reason: verification.reason,
       order,
-      redirectUrl: getFrontendResultUrl("fail", {
+      redirectUrl: getFrontendResultUrl(redirectType, {
         tranId: order.tranId,
         orderId: String(order._id),
         reason: "unverified_callback",
@@ -770,121 +791,16 @@ export async function handlePaymentFail(payloadBody) {
   }
 
   const gatewayElement = verification.element || {};
-
-  // Re-check: success may have confirmed while we were verifying.
-  const latestBeforeWrite = await Order.findById(order._id);
-  if (latestBeforeWrite?.status === "confirmed" && latestBeforeWrite?.paymentStatus === "paid") {
-    return {
-      alreadyProcessed: true,
-      verified: true,
-      order: latestBeforeWrite,
-      redirectUrl: getFrontendResultUrl("success", { tranId: latestBeforeWrite.tranId, orderId: String(latestBeforeWrite._id) }),
-    };
-  }
-  if (latestBeforeWrite?.paymentStatus === "refund_pending") {
-    return {
-      alreadyProcessed: true,
-      verified: true,
-      order: latestBeforeWrite,
-      redirectUrl: getFrontendResultUrl("fail", { tranId: latestBeforeWrite.tranId, orderId: String(latestBeforeWrite._id), reason: "refund_pending" }),
-    };
-  }
-
-  await ensurePaymentRecord({
-    order: latestBeforeWrite || order,
-    tranId: (latestBeforeWrite || order).tranId,
-    valId: typeof gatewayElement.val_id === "string" && gatewayElement.val_id ? gatewayElement.val_id : undefined,
-    amount: (latestBeforeWrite || order).totalAmount,
-    currency: "BDT",
-    status: "FAILED",
-    cardType: typeof gatewayElement.card_type === "string" ? gatewayElement.card_type : undefined,
-  });
-
-  // Only mark as failed when the order is still awaiting payment.
-  await Order.updateOne(
-    { _id: order._id, status: "pending", paymentStatus: "unpaid" },
-    { $set: { status: "failed", paymentStatus: "unpaid" } }
-  );
-
-  const failedOrder = await Order.findById(order._id);
-  return {
-    alreadyProcessed: false,
-    verified: true,
-    order: failedOrder,
-    redirectUrl: getFrontendResultUrl("fail", { tranId: order.tranId, orderId: String(order._id), reason: "payment_failed" }),
-  };
-}
-
-export async function handlePaymentCancel(payloadBody) {
-  const payload = extractCallbackPayload(payloadBody);
-  if (!payload.tranId) throw new AppError(400, "Missing transaction ID.");
-
-  const order = await findOrderByTranIdOrThrow(payload.tranId);
-
-  // Never downgrade a confirmed/paid order.
-  if (order.status === "confirmed" && order.paymentStatus === "paid") {
-    return {
-      alreadyProcessed: true,
-      order,
-      redirectUrl: getFrontendResultUrl("success", { tranId: order.tranId, orderId: String(order._id) }),
-    };
-  }
-
-  // Preserve validated-payment refund-pending state.
-  if (order.paymentStatus === "refund_pending") {
-    return {
-      alreadyProcessed: true,
-      order,
-      redirectUrl: getFrontendResultUrl("fail", { tranId: order.tranId, orderId: String(order._id), reason: "refund_pending" }),
-    };
-  }
-
-  // If already marked failed/unpaid, treat as already processed without
-  // mutating again. Do not create records from an unverified callback.
-  if (order.status === "failed" && order.paymentStatus === "unpaid") {
-    const existingCancelled = await Payment.findOne({ tranId: order.tranId, status: "CANCELLED" });
-    if (existingCancelled) {
-      return {
-        alreadyProcessed: true,
-        order,
-        redirectUrl: getFrontendResultUrl("cancel", { tranId: order.tranId, orderId: String(order._id), reason: "payment_cancelled" }),
-      };
-    }
-    // Fall through to gateway verification to safely reconcile missing record.
-  }
-
-  // Verify with SSLCommerz Transaction Query API (server-side, credentialed).
-  // Do NOT trust callback amount/currency/val_id/card_type for mutation.
-  const verification = await verifyFailOrCancelWithGateway({
-    tranId: order.tranId,
-    order: order,
-    expectedStatuses: ["CANCELLED", "FAILED", "EXPIRED", "UNATTEMPTED"],
-  });
-
-  if (verification.gatewaySaysPaid) {
-    // Gateway indicates this tran_id is VALID/VALIDATED; never downgrade.
-    return {
-      alreadyProcessed: true,
-      order,
-      verified: false,
-      reason: verification.reason,
-      redirectUrl: getFrontendResultUrl("fail", {
-        tranId: order.tranId,
-        orderId: String(order._id),
-        reason: "gateway_reports_valid",
-      }),
-    };
-  }
-
-  if (!verification.verified) {
-    // Unverified/forged/ambiguous callback: no state change, no misleading record.
+  // Record status MUST come from verified gateway status (never callback POST, never route name).
+  const recordStatus = gatewayStatusToPaymentRecordStatus(verification.status);
+  if (recordStatus !== "FAILED" && recordStatus !== "CANCELLED") {
     return {
       alreadyProcessed: false,
       verified: false,
       ignored: true,
-      reason: verification.reason,
+      reason: "unsupported_gateway_status",
       order,
-      redirectUrl: getFrontendResultUrl("cancel", {
+      redirectUrl: getFrontendResultUrl(redirectType, {
         tranId: order.tranId,
         orderId: String(order._id),
         reason: "unverified_callback",
@@ -892,50 +808,149 @@ export async function handlePaymentCancel(payloadBody) {
     };
   }
 
-  const gatewayElement = verification.element || {};
+  // Atomically transition pending/unpaid -> failed/unpaid and persist the
+  // corresponding terminal Payment record in the SAME transaction.
+  // If another callback already confirmed/paid or moved to refund_pending,
+  // do not create a misleading terminal record.
+  const outcome = await runInTransaction(async (session) => {
+    const freshOrder = await Order.findOne({ _id: order._id }).session(session);
+    if (!freshOrder) {
+      throw new AppError(404, "Order not found for this transaction.");
+    }
 
-  // Re-check: success may have confirmed while we were verifying.
-  const latestBeforeWrite = await Order.findById(order._id);
-  if (latestBeforeWrite?.status === "confirmed" && latestBeforeWrite?.paymentStatus === "paid") {
-    return {
-      alreadyProcessed: true,
-      verified: true,
-      order: latestBeforeWrite,
-      redirectUrl: getFrontendResultUrl("success", { tranId: latestBeforeWrite.tranId, orderId: String(latestBeforeWrite._id) }),
-    };
-  }
-  if (latestBeforeWrite?.paymentStatus === "refund_pending") {
-    return {
-      alreadyProcessed: true,
-      verified: true,
-      order: latestBeforeWrite,
-      redirectUrl: getFrontendResultUrl("fail", { tranId: latestBeforeWrite.tranId, orderId: String(latestBeforeWrite._id), reason: "refund_pending" }),
-    };
-  }
+    if (freshOrder.status === "confirmed" && freshOrder.paymentStatus === "paid") {
+      return { type: "already_confirmed", order: freshOrder };
+    }
 
-  await ensurePaymentRecord({
-    order: latestBeforeWrite || order,
-    tranId: (latestBeforeWrite || order).tranId,
-    valId: typeof gatewayElement.val_id === "string" && gatewayElement.val_id ? gatewayElement.val_id : undefined,
-    amount: (latestBeforeWrite || order).totalAmount,
-    currency: "BDT",
-    status: "CANCELLED",
-    cardType: typeof gatewayElement.card_type === "string" ? gatewayElement.card_type : undefined,
+    if (freshOrder.paymentStatus === "refund_pending") {
+      return { type: "refund_pending", order: freshOrder };
+    }
+
+    if (freshOrder.status === "pending" && freshOrder.paymentStatus === "unpaid") {
+      // Conditional transition: only move pending/unpaid -> failed/unpaid.
+      const updateResult = await Order.updateOne(
+        { _id: freshOrder._id, status: "pending", paymentStatus: "unpaid", tranId: freshOrder.tranId },
+        { $set: { status: "failed", paymentStatus: "unpaid" } },
+        { session }
+      );
+
+      if (updateResult.modifiedCount === 1) {
+        // Transition succeeded in this transaction: create matching terminal record.
+        const { payment } = await ensurePaymentRecord({
+          order: freshOrder,
+          tranId: freshOrder.tranId,
+          valId: typeof gatewayElement.val_id === "string" && gatewayElement.val_id ? gatewayElement.val_id : undefined,
+          amount: freshOrder.totalAmount,
+          currency: "BDT",
+          status: recordStatus,
+          cardType: typeof gatewayElement.card_type === "string" && gatewayElement.card_type ? gatewayElement.card_type : undefined,
+          session,
+        });
+        const updatedOrder = await Order.findById(freshOrder._id).session(session);
+        return { type: "terminal_recorded", order: updatedOrder || { ...freshOrder, status: "failed", paymentStatus: "unpaid" }, payment, recordStatus };
+      }
+
+      // CAS lost: re-read and fall through to safe handling below.
+      const racedOrder = await Order.findById(freshOrder._id).session(session);
+      if (racedOrder?.status === "confirmed" && racedOrder?.paymentStatus === "paid") {
+        return { type: "already_confirmed", order: racedOrder };
+      }
+      if (racedOrder?.paymentStatus === "refund_pending") {
+        return { type: "refund_pending", order: racedOrder };
+      }
+      if (racedOrder?.status === "failed" && racedOrder?.paymentStatus === "unpaid") {
+        // Another terminal callback won the race and already recorded appropriately.
+        const existingFailed = await Payment.findOne({ tranId: racedOrder.tranId, status: "FAILED" }).session(session);
+        const existingCancelled = existingFailed ? null : await Payment.findOne({ tranId: racedOrder.tranId, status: "CANCELLED" }).session(session);
+        const existingTerminal = existingFailed || existingCancelled;
+        return { type: "already_failed", order: racedOrder, payment: existingTerminal, recordStatus: existingTerminal?.status };
+      }
+      return { type: "not_payable", order: racedOrder || freshOrder };
+    }
+
+    if (freshOrder.status === "failed" && freshOrder.paymentStatus === "unpaid") {
+      // Reconciliation: order is already failed/unpaid but may be missing a terminal record.
+      // Not misleading (order is not paid/refund_pending). Use gateway-verified status.
+      const { payment } = await ensurePaymentRecord({
+        order: freshOrder,
+        tranId: freshOrder.tranId,
+        valId: typeof gatewayElement.val_id === "string" && gatewayElement.val_id ? gatewayElement.val_id : undefined,
+        amount: freshOrder.totalAmount,
+        currency: "BDT",
+        status: recordStatus,
+        cardType: typeof gatewayElement.card_type === "string" && gatewayElement.card_type ? gatewayElement.card_type : undefined,
+        session,
+      });
+      return { type: "already_failed", order: freshOrder, payment, recordStatus };
+    }
+
+    return { type: "not_payable", order: freshOrder };
   });
 
-  // Only mark as failed when the order is still awaiting payment.
-  await Order.updateOne(
-    { _id: order._id, status: "pending", paymentStatus: "unpaid" },
-    { $set: { status: "failed", paymentStatus: "unpaid" } }
-  );
+  if (outcome.type === "already_confirmed") {
+    return {
+      alreadyProcessed: true,
+      verified: true,
+      order: outcome.order,
+      redirectUrl: getFrontendResultUrl("success", { tranId: outcome.order.tranId, orderId: String(outcome.order._id) }),
+    };
+  }
 
-  const cancelledOrder = await Order.findById(order._id);
+  if (outcome.type === "refund_pending") {
+    return {
+      alreadyProcessed: true,
+      verified: true,
+      order: outcome.order,
+      redirectUrl: getFrontendResultUrl("fail", { tranId: outcome.order.tranId, orderId: String(outcome.order._id), reason: "refund_pending" }),
+    };
+  }
+
+  if (outcome.type === "terminal_recorded") {
+    return {
+      alreadyProcessed: false,
+      verified: true,
+      order: outcome.order,
+      paymentStatusRecorded: outcome.recordStatus,
+      redirectUrl: getFrontendResultUrl(redirectType, { tranId: order.tranId, orderId: String(order._id), reason: processedReason }),
+    };
+  }
+
+  if (outcome.type === "already_failed") {
+    return {
+      alreadyProcessed: true,
+      verified: true,
+      order: outcome.order,
+      paymentStatusRecorded: outcome.recordStatus,
+      redirectUrl: getFrontendResultUrl(redirectType, { tranId: order.tranId, orderId: String(order._id), reason: processedReason }),
+    };
+  }
+
   return {
-    alreadyProcessed: false,
+    alreadyProcessed: true,
     verified: true,
-    order: cancelledOrder,
-    redirectUrl: getFrontendResultUrl("cancel", { tranId: order.tranId, orderId: String(order._id), reason: "payment_cancelled" }),
+    order: outcome.order,
+    redirectUrl: getFrontendResultUrl("fail", { tranId: order.tranId, orderId: String(order._id), reason: "order_not_payable" }),
   };
+}
+
+export async function handlePaymentFail(payloadBody) {
+  // Fail callback: accept verified terminal non-success gateway statuses.
+  // Record status is derived from verified gateway status (never route name / POST body).
+  return handleTerminalCallback(payloadBody, {
+    expectedGatewayStatuses: ["FAILED", "CANCELLED"],
+    redirectType: "fail",
+    processedReason: "payment_failed",
+  });
+}
+
+export async function handlePaymentCancel(payloadBody) {
+  // Cancel callback: accept verified terminal non-success gateway statuses.
+  // Record status is derived from verified gateway status (never route name / POST body).
+  return handleTerminalCallback(payloadBody, {
+    expectedGatewayStatuses: ["CANCELLED", "FAILED", "EXPIRED", "UNATTEMPTED"],
+    redirectType: "cancel",
+    processedReason: "payment_cancelled",
+  });
 }
 
 export async function getMyPayments(authUser, query = {}) {
