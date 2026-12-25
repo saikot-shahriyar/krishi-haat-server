@@ -159,6 +159,30 @@ beforeEach(() => {
         },
       };
     }
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      // Default: gateway confirms a FAILED terminal transaction for the tran_id.
+      // Individual tests override global.fetch when they need different gateway states.
+      const requestedTranId = new URL(urlStr).searchParams.get('tran_id') || orderState.tranId;
+      return {
+        ok: true,
+        async text() {
+          return JSON.stringify({
+            APIConnect: 'DONE',
+            no_of_trans_found: 1,
+            element: [
+              {
+                tran_id: requestedTranId,
+                status: 'FAILED',
+                val_id: '',
+                amount: String(orderState.totalAmount),
+                currency: 'BDT',
+                card_type: 'VISA',
+              },
+            ],
+          });
+        },
+      };
+    }
     throw new Error('unexpected fetch ' + url);
   };
 });
@@ -363,4 +387,200 @@ test('12) missing amount/currency or missing/mismatched val_id are rejected safe
     assert.equal(batchState.availableKg, 10, c.name + ': stock must not be deducted');
     assert.equal(paymentRecords.filter((p) => p.status === 'VALID').length, 0, c.name + ': no VALID payment');
   }
+});
+
+// --- Security-focused tests for Fail/Cancel callback verification ---
+
+test('13) forged fail callback (gateway query not verified) does not mutate pending order or create record', async () => {
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      return { ok: true, async text() { return JSON.stringify({ APIConnect: 'DONE', no_of_trans_found: 0, element: [] }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  const result = await handlePaymentFail({ tran_id: orderState.tranId, amount: '1', currency: 'USD', val_id: 'FAKE' });
+  assert.equal(result.ignored, true);
+  assert.equal(result.verified, false);
+  assert.equal(orderState.status, 'pending');
+  assert.equal(orderState.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.length, 0);
+});
+
+test('14) forged cancel callback (gateway query not verified) does not mutate pending order or create record', async () => {
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      return { ok: true, async text() { return JSON.stringify({ APIConnect: 'DONE', no_of_trans_found: 0, element: [] }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  const result = await handlePaymentCancel({ tran_id: orderState.tranId, amount: '1', currency: 'USD' });
+  assert.equal(result.ignored, true);
+  assert.equal(result.verified, false);
+  assert.equal(orderState.status, 'pending');
+  assert.equal(orderState.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.length, 0);
+});
+
+test('15) fail callback is ignored when gateway reports VALID (no downgrade, no record)', async () => {
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      return { ok: true, async text() { return JSON.stringify({ APIConnect: 'DONE', no_of_trans_found: 1, element: [{ tran_id: orderState.tranId, status: 'VALID', amount: '1050', currency: 'BDT', val_id: 'REAL' }] }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  const result = await handlePaymentFail({ tran_id: orderState.tranId });
+  assert.equal(result.verified, false);
+  assert.equal(orderState.status, 'pending');
+  assert.equal(orderState.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.length, 0);
+});
+
+test('16) cancel callback is ignored when gateway reports VALIDATED (no downgrade, no record)', async () => {
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      return { ok: true, async text() { return JSON.stringify({ APIConnect: 'DONE', no_of_trans_found: 1, element: [{ tran_id: orderState.tranId, status: 'VALIDATED', amount: '1050', currency: 'BDT', val_id: 'REAL' }] }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  const result = await handlePaymentCancel({ tran_id: orderState.tranId });
+  assert.equal(result.verified, false);
+  assert.equal(orderState.status, 'pending');
+  assert.equal(orderState.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.length, 0);
+});
+
+test('17) legitimate verified fail callback marks order failed and records FAILED with server-side amount/currency', async () => {
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      return { ok: true, async text() { return JSON.stringify({ APIConnect: 'DONE', no_of_trans_found: 1, element: [{ tran_id: orderState.tranId, status: 'FAILED', amount: '1050', currency: 'BDT', val_id: 'GWV1', card_type: 'BKASH-BKash' }] }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  const result = await handlePaymentFail({ tran_id: orderState.tranId, amount: '1', currency: 'USD', val_id: 'FAKE', card_type: 'FAKECARD' });
+  assert.equal(result.verified, true);
+  assert.equal(result.order.status, 'failed');
+  assert.equal(result.order.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.length, 1);
+  assert.equal(paymentRecords[0].status, 'FAILED');
+  assert.equal(paymentRecords[0].amount, 1050);
+  assert.equal(paymentRecords[0].currency, 'BDT');
+  assert.equal(paymentRecords[0].valId, 'GWV1');
+  assert.equal(paymentRecords[0].cardType, 'BKASH-BKash');
+});
+
+test('18) legitimate verified cancel callback marks order failed and records CANCELLED with server-side amount/currency', async () => {
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      return { ok: true, async text() { return JSON.stringify({ APIConnect: 'DONE', no_of_trans_found: 1, element: [{ tran_id: orderState.tranId, status: 'CANCELLED', amount: '1050', currency: 'BDT', val_id: 'GWV2', card_type: 'NAGAD' }] }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  const result = await handlePaymentCancel({ tran_id: orderState.tranId, amount: '999', currency: 'EUR', val_id: 'FAKE', card_type: 'FAKECARD' });
+  assert.equal(result.verified, true);
+  assert.equal(result.order.status, 'failed');
+  assert.equal(result.order.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.length, 1);
+  assert.equal(paymentRecords[0].status, 'CANCELLED');
+  assert.equal(paymentRecords[0].amount, 1050);
+  assert.equal(paymentRecords[0].currency, 'BDT');
+  assert.equal(paymentRecords[0].valId, 'GWV2');
+  assert.equal(paymentRecords[0].cardType, 'NAGAD');
+});
+
+test('19) forged fail callback cannot override amount/currency on an existing legitimate failed record', async () => {
+  // Legitimate verified fail first
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      return { ok: true, async text() { return JSON.stringify({ APIConnect: 'DONE', no_of_trans_found: 1, element: [{ tran_id: orderState.tranId, status: 'FAILED', amount: '1050', currency: 'BDT', val_id: 'GWV1', card_type: 'VISA' }] }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+  await handlePaymentFail({ tran_id: orderState.tranId });
+
+  // Forged duplicate/replay with tampered fields and unverifiable gateway response
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      return { ok: true, async text() { return JSON.stringify({ APIConnect: 'FAILED', element: [] }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+  const result = await handlePaymentFail({ tran_id: orderState.tranId, amount: '1', currency: 'USD', val_id: 'HACK', card_type: 'HACK' });
+  assert.equal(result.alreadyProcessed, true);
+  assert.equal(paymentRecords.length, 1);
+  assert.equal(paymentRecords[0].amount, 1050);
+  assert.equal(paymentRecords[0].currency, 'BDT');
+  assert.equal(paymentRecords[0].valId, 'GWV1');
+});
+
+test('20) unknown tran_id on fail/cancel returns 404 and creates no records', async () => {
+  await assert.rejects(
+    () => handlePaymentFail({ tran_id: 'NOPE-UNKNOWN' }),
+    (err) => err.statusCode === 404
+  );
+  await assert.rejects(
+    () => handlePaymentCancel({ tran_id: 'NOPE-UNKNOWN' }),
+    (err) => err.statusCode === 404
+  );
+  assert.equal(paymentRecords.length, 0);
+  assert.equal(orderState.status, 'pending');
+});
+
+test('21) duplicate verified fail callbacks are idempotent (no duplicate records/state churn)', async () => {
+  const r1 = await handlePaymentFail({ tran_id: orderState.tranId });
+  const r2 = await handlePaymentFail({ tran_id: orderState.tranId });
+  assert.equal(r1.verified, true);
+  assert.equal(r2.alreadyProcessed, true);
+  assert.equal(orderState.status, 'failed');
+  assert.equal(orderState.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.filter((p) => p.status === 'FAILED').length, 1);
+});
+
+
+test('22) duplicate verified cancel callbacks are idempotent (no duplicate records/state churn)', async () => {
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      return { ok: true, async text() { return JSON.stringify({ APIConnect: 'DONE', no_of_trans_found: 1, element: [{ tran_id: orderState.tranId, status: 'CANCELLED', amount: '1050', currency: 'BDT' }] }); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+  const r1 = await handlePaymentCancel({ tran_id: orderState.tranId });
+  const r2 = await handlePaymentCancel({ tran_id: orderState.tranId });
+  assert.equal(r1.verified, true);
+  assert.equal(r2.alreadyProcessed, true);
+  assert.equal(orderState.status, 'failed');
+  assert.equal(orderState.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.filter((p) => p.status === 'CANCELLED').length, 1);
+});
+
+test('23) gateway query API failure does not mutate order or create record', async () => {
+  global.fetch = async (url) => {
+    const urlStr = String(url);
+    if (urlStr.includes('merchantTransIDvalidationAPI.php')) {
+      return { ok: false, async text() { return JSON.stringify({}); } };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+
+  await assert.rejects(
+    () => handlePaymentFail({ tran_id: orderState.tranId }),
+    (err) => err.statusCode === 502
+  );
+  assert.equal(orderState.status, 'pending');
+  assert.equal(orderState.paymentStatus, 'unpaid');
+  assert.equal(paymentRecords.length, 0);
 });

@@ -1,12 +1,18 @@
 import mongoose from "mongoose";
+import crypto from "node:crypto";
 import { Batch } from "../batch/batch.model.js";
 import { Order } from "../order/order.model.js";
 import { Payment } from "./payment.model.js";
 import { AppError } from "../../utils/AppError.js";
 import { validateObjectId } from "../../utils/validation.js";
+import { isHarvestDateTodayOrPast } from "../../utils/harvestDate.js";
 
 const SSLCOMMERZ_INIT_URL = "https://sandbox.sslcommerz.com/gwprocess/v4/api.php";
 const SSLCOMMERZ_VALIDATION_URL = "https://sandbox.sslcommerz.com/validator/api/validationserverAPI.php";
+// Official server-side transaction query API (Transaction Query by tran_id).
+// Used to verify fail/cancel callbacks because redirect/IPN callbacks themselves
+// are not cryptographically signed by SSLCommerz in the documented v4 flow.
+const SSLCOMMERZ_TRANS_QUERY_URL = "https://sandbox.sslcommerz.com/validator/api/merchantTransIDvalidationAPI.php";
 
 function getSslCredentials() {
   const storeId = process.env.SSLCOMMERZ_STORE_ID;
@@ -92,11 +98,8 @@ export async function initiateSslPaymentForOrder(order, buyer) {
     throw new AppError(409, "This batch is no longer open for payment.");
   }
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const harvest = new Date(batch.harvestDate);
-  harvest.setHours(0, 0, 0, 0);
-  if (harvest < today) {
+  // Use the same Asia/Dhaka calendar-date rule as batch validation (today or past is not allowed).
+  if (isHarvestDateTodayOrPast(batch.harvestDate)) {
     throw new AppError(409, "This batch harvest date has passed.");
   }
 
@@ -144,16 +147,28 @@ export async function initiateSslPaymentForOrder(order, buyer) {
       errorCategory: error?.name || "ConnectionError",
       message: typeof error?.message === "string" ? error.message : "Connection failed",
     });
-    throw new AppError(502, "Failed to connect to payment gateway.");
+    const err = new AppError(502, "Failed to connect to payment gateway.");
+    err.gatewaySessionMayExist = true; // no response received; ambiguous
+    throw err;
   }
 
-  const data = await parseSslResponse(response);
+  let data;
+  try {
+    data = await parseSslResponse(response);
+  } catch (parseErr) {
+    // Got a response but could not parse it; ambiguous.
+    if (parseErr instanceof AppError) parseErr.gatewaySessionMayExist = true;
+    throw parseErr;
+  }
   const gatewayUrl = data?.GatewayPageURL || data?.redirectGatewayURL;
   if (!response.ok || !gatewayUrl) {
+    // Gateway responded but rejected initialization; no session URL was issued.
     const reason = typeof data?.failedreason === "string" && data.failedreason
       ? data.failedreason
       : "Payment gateway could not initialize the transaction.";
-    throw new AppError(502, reason);
+    const err = new AppError(502, reason);
+    err.gatewaySessionMayExist = false;
+    throw err;
   }
 
   return {
@@ -589,8 +604,97 @@ export async function handlePaymentSuccess(payloadBody) {
   };
 }
 
+async function queryGatewayTransactionsByTranId(tranId) {
+  const { storeId, storePasswd } = getSslCredentials();
+  const url = new URL(SSLCOMMERZ_TRANS_QUERY_URL);
+  url.searchParams.set("tran_id", tranId);
+  url.searchParams.set("store_id", storeId);
+  url.searchParams.set("store_passwd", storePasswd);
+  url.searchParams.set("format", "json");
+
+  let response;
+  try {
+    response = await fetch(url.toString(), { method: "GET" });
+  } catch {
+    throw new AppError(502, "Failed to connect to payment verification service.");
+  }
+
+  const data = await parseSslResponse(response);
+  if (!response.ok) {
+    throw new AppError(502, "Payment verification request failed.");
+  }
+  return data;
+}
+
+function pickGatewayElementsForTranId(data, tranId) {
+  const elements = Array.isArray(data?.element) ? data.element : [];
+  return elements.filter((el) => String(el?.tran_id || "") === String(tranId));
+}
+
+function elementAmountMatchesOrder(el, expectedAmount) {
+  // Defensively verify amount when the gateway provides it.
+  const raw = el?.amount ?? el?.currency_amount;
+  if (raw === undefined || raw === null || raw === "") return true; // not provided
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return false;
+  return amountsMatch(num, expectedAmount);
+}
+
+function elementCurrencyMatchesExpected(el) {
+  // If currency is present, it must match BDT (our only supported currency).
+  const cur = el?.currency ?? el?.currency_type;
+  if (cur === undefined || cur === null || cur === "") return true;
+  const normalized = String(cur).trim().toUpperCase();
+  if (!normalized) return true;
+  return normalized === "BDT";
+}
+
+async function verifyFailOrCancelWithGateway({ tranId, order, expectedStatuses }) {
+  // Official server-side verification: Transaction Query by tran_id.
+  // We never trust callback POST fields for state mutation.
+  const data = await queryGatewayTransactionsByTranId(tranId);
+
+  if (String(data?.APIConnect || "").toUpperCase() !== "DONE") {
+    return { verified: false, reason: "gateway_api_not_connected", data };
+  }
+
+  const matches = pickGatewayElementsForTranId(data, tranId);
+  if (matches.length === 0) {
+    return { verified: false, reason: "no_matching_transaction", data };
+  }
+
+  const normalized = matches.map((el) => ({
+    el,
+    status: String(el?.status || "").trim().toUpperCase(),
+  }));
+
+  // If gateway shows any VALID/VALIDATED record for this tran_id, do not treat
+  // as fail/cancel. This prevents forged fail/cancel downgrades.
+  const hasValid = normalized.some((m) => m.status === "VALID" || m.status === "VALIDATED");
+  if (hasValid) {
+    return { verified: false, gatewaySaysPaid: true, reason: "gateway_reports_valid", data, matches };
+  }
+
+  // Accept only explicit, matching, non-success terminal statuses for this endpoint.
+  const acceptable = new Set(expectedStatuses.map((s) => String(s).toUpperCase()));
+  const matched = normalized.find((m) => {
+    if (!acceptable.has(m.status)) return false;
+    if (!elementAmountMatchesOrder(m.el, order.totalAmount)) return false;
+    if (!elementCurrencyMatchesExpected(m.el)) return false;
+    return true;
+  });
+
+  if (!matched) {
+    return { verified: false, reason: "no_matching_terminal_status", data, matches };
+  }
+
+  return { verified: true, data, element: matched.el, status: matched.status };
+}
+
 export async function handlePaymentFail(payloadBody) {
   const payload = extractCallbackPayload(payloadBody);
+  if (!payload.tranId) throw new AppError(400, "Missing transaction ID.");
+
   const order = await findOrderByTranIdOrThrow(payload.tranId);
 
   // Never downgrade a confirmed/paid order.
@@ -611,29 +715,101 @@ export async function handlePaymentFail(payloadBody) {
     };
   }
 
-  await ensurePaymentRecord({
-    order,
+  // If already marked failed/unpaid, treat as already processed without
+  // mutating again. Do not create records from an unverified callback.
+  if (order.status === "failed" && order.paymentStatus === "unpaid") {
+    const existingFailed = await Payment.findOne({ tranId: order.tranId, status: "FAILED" });
+    if (existingFailed) {
+      return {
+        alreadyProcessed: true,
+        order,
+        redirectUrl: getFrontendResultUrl("fail", { tranId: order.tranId, orderId: String(order._id), reason: "payment_failed" }),
+      };
+    }
+    // Fall through to gateway verification to safely reconcile missing record.
+  }
+
+  // Verify with SSLCommerz Transaction Query API (server-side, credentialed).
+  // Do NOT trust callback amount/currency/val_id/card_type for mutation.
+  const verification = await verifyFailOrCancelWithGateway({
     tranId: order.tranId,
-    valId: payload.valId || undefined,
-    amount: payload.amount ?? order.totalAmount,
-    currency: payload.currency || "BDT",
+    order: order,
+    expectedStatuses: ["FAILED", "CANCELLED"],
+  });
+
+  if (verification.gatewaySaysPaid) {
+    // Gateway indicates this tran_id is VALID/VALIDATED; never downgrade.
+    // Do not confirm here (success flow owns confirmation via val_id validation).
+    return {
+      alreadyProcessed: true,
+      order,
+      verified: false,
+      reason: verification.reason,
+      redirectUrl: getFrontendResultUrl("fail", {
+        tranId: order.tranId,
+        orderId: String(order._id),
+        reason: "gateway_reports_valid",
+      }),
+    };
+  }
+
+  if (!verification.verified) {
+    // Unverified/forged/ambiguous callback: no state change, no misleading record.
+    return {
+      alreadyProcessed: false,
+      verified: false,
+      ignored: true,
+      reason: verification.reason,
+      order,
+      redirectUrl: getFrontendResultUrl("fail", {
+        tranId: order.tranId,
+        orderId: String(order._id),
+        reason: "unverified_callback",
+      }),
+    };
+  }
+
+  const gatewayElement = verification.element || {};
+
+  // Re-check: success may have confirmed while we were verifying.
+  const latestBeforeWrite = await Order.findById(order._id);
+  if (latestBeforeWrite?.status === "confirmed" && latestBeforeWrite?.paymentStatus === "paid") {
+    return {
+      alreadyProcessed: true,
+      verified: true,
+      order: latestBeforeWrite,
+      redirectUrl: getFrontendResultUrl("success", { tranId: latestBeforeWrite.tranId, orderId: String(latestBeforeWrite._id) }),
+    };
+  }
+  if (latestBeforeWrite?.paymentStatus === "refund_pending") {
+    return {
+      alreadyProcessed: true,
+      verified: true,
+      order: latestBeforeWrite,
+      redirectUrl: getFrontendResultUrl("fail", { tranId: latestBeforeWrite.tranId, orderId: String(latestBeforeWrite._id), reason: "refund_pending" }),
+    };
+  }
+
+  await ensurePaymentRecord({
+    order: latestBeforeWrite || order,
+    tranId: (latestBeforeWrite || order).tranId,
+    valId: typeof gatewayElement.val_id === "string" && gatewayElement.val_id ? gatewayElement.val_id : undefined,
+    amount: (latestBeforeWrite || order).totalAmount,
+    currency: "BDT",
     status: "FAILED",
-    cardType: payload.cardType,
+    cardType: typeof gatewayElement.card_type === "string" ? gatewayElement.card_type : undefined,
   });
 
   // Only mark as failed when the order is still awaiting payment.
-  // This does NOT block a later genuinely validated success callback, because
-  // success handling re-validates with SSLCommerz and accepts failed/unpaid.
-  if (order.status === "pending" && order.paymentStatus === "unpaid") {
-    await Order.updateOne(
-      { _id: order._id, status: "pending", paymentStatus: "unpaid" },
-      { $set: { status: "failed", paymentStatus: "unpaid" } }
-    );
-  }
+  await Order.updateOne(
+    { _id: order._id, status: "pending", paymentStatus: "unpaid" },
+    { $set: { status: "failed", paymentStatus: "unpaid" } }
+  );
 
   const failedOrder = await Order.findById(order._id);
   return {
     alreadyProcessed: false,
+    verified: true,
     order: failedOrder,
     redirectUrl: getFrontendResultUrl("fail", { tranId: order.tranId, orderId: String(order._id), reason: "payment_failed" }),
   };
@@ -641,6 +817,8 @@ export async function handlePaymentFail(payloadBody) {
 
 export async function handlePaymentCancel(payloadBody) {
   const payload = extractCallbackPayload(payloadBody);
+  if (!payload.tranId) throw new AppError(400, "Missing transaction ID.");
+
   const order = await findOrderByTranIdOrThrow(payload.tranId);
 
   // Never downgrade a confirmed/paid order.
@@ -661,28 +839,100 @@ export async function handlePaymentCancel(payloadBody) {
     };
   }
 
-  await ensurePaymentRecord({
-    order,
+  // If already marked failed/unpaid, treat as already processed without
+  // mutating again. Do not create records from an unverified callback.
+  if (order.status === "failed" && order.paymentStatus === "unpaid") {
+    const existingCancelled = await Payment.findOne({ tranId: order.tranId, status: "CANCELLED" });
+    if (existingCancelled) {
+      return {
+        alreadyProcessed: true,
+        order,
+        redirectUrl: getFrontendResultUrl("cancel", { tranId: order.tranId, orderId: String(order._id), reason: "payment_cancelled" }),
+      };
+    }
+    // Fall through to gateway verification to safely reconcile missing record.
+  }
+
+  // Verify with SSLCommerz Transaction Query API (server-side, credentialed).
+  // Do NOT trust callback amount/currency/val_id/card_type for mutation.
+  const verification = await verifyFailOrCancelWithGateway({
     tranId: order.tranId,
-    valId: payload.valId || undefined,
-    amount: payload.amount ?? order.totalAmount,
-    currency: payload.currency || "BDT",
+    order: order,
+    expectedStatuses: ["CANCELLED", "FAILED", "EXPIRED", "UNATTEMPTED"],
+  });
+
+  if (verification.gatewaySaysPaid) {
+    // Gateway indicates this tran_id is VALID/VALIDATED; never downgrade.
+    return {
+      alreadyProcessed: true,
+      order,
+      verified: false,
+      reason: verification.reason,
+      redirectUrl: getFrontendResultUrl("fail", {
+        tranId: order.tranId,
+        orderId: String(order._id),
+        reason: "gateway_reports_valid",
+      }),
+    };
+  }
+
+  if (!verification.verified) {
+    // Unverified/forged/ambiguous callback: no state change, no misleading record.
+    return {
+      alreadyProcessed: false,
+      verified: false,
+      ignored: true,
+      reason: verification.reason,
+      order,
+      redirectUrl: getFrontendResultUrl("cancel", {
+        tranId: order.tranId,
+        orderId: String(order._id),
+        reason: "unverified_callback",
+      }),
+    };
+  }
+
+  const gatewayElement = verification.element || {};
+
+  // Re-check: success may have confirmed while we were verifying.
+  const latestBeforeWrite = await Order.findById(order._id);
+  if (latestBeforeWrite?.status === "confirmed" && latestBeforeWrite?.paymentStatus === "paid") {
+    return {
+      alreadyProcessed: true,
+      verified: true,
+      order: latestBeforeWrite,
+      redirectUrl: getFrontendResultUrl("success", { tranId: latestBeforeWrite.tranId, orderId: String(latestBeforeWrite._id) }),
+    };
+  }
+  if (latestBeforeWrite?.paymentStatus === "refund_pending") {
+    return {
+      alreadyProcessed: true,
+      verified: true,
+      order: latestBeforeWrite,
+      redirectUrl: getFrontendResultUrl("fail", { tranId: latestBeforeWrite.tranId, orderId: String(latestBeforeWrite._id), reason: "refund_pending" }),
+    };
+  }
+
+  await ensurePaymentRecord({
+    order: latestBeforeWrite || order,
+    tranId: (latestBeforeWrite || order).tranId,
+    valId: typeof gatewayElement.val_id === "string" && gatewayElement.val_id ? gatewayElement.val_id : undefined,
+    amount: (latestBeforeWrite || order).totalAmount,
+    currency: "BDT",
     status: "CANCELLED",
-    cardType: payload.cardType,
+    cardType: typeof gatewayElement.card_type === "string" ? gatewayElement.card_type : undefined,
   });
 
   // Only mark as failed when the order is still awaiting payment.
-  // This does NOT block a later genuinely validated success callback.
-  if (order.status === "pending" && order.paymentStatus === "unpaid") {
-    await Order.updateOne(
-      { _id: order._id, status: "pending", paymentStatus: "unpaid" },
-      { $set: { status: "failed", paymentStatus: "unpaid" } }
-    );
-  }
+  await Order.updateOne(
+    { _id: order._id, status: "pending", paymentStatus: "unpaid" },
+    { $set: { status: "failed", paymentStatus: "unpaid" } }
+  );
 
   const cancelledOrder = await Order.findById(order._id);
   return {
     alreadyProcessed: false,
+    verified: true,
     order: cancelledOrder,
     redirectUrl: getFrontendResultUrl("cancel", { tranId: order.tranId, orderId: String(order._id), reason: "payment_cancelled" }),
   };
@@ -704,6 +954,78 @@ export async function getMyPayments(authUser, query = {}) {
   return Payment.find(filter).sort({ createdAt: -1, _id: -1 });
 }
 
+function generateTranId() {
+  return `KH-${Date.now()}-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
+}
+
+function isTerminalGatewayStatus(status) {
+  const s = String(status || "").trim().toUpperCase();
+  return ["FAILED", "CANCELLED", "EXPIRED", "UNATTEMPTED"].includes(s);
+}
+
+async function assertCurrentAttemptSafeToReplace(order) {
+  // failed/unpaid means a verified fail/cancel callback already marked this attempt terminal.
+  if (order.status === "failed" && order.paymentStatus === "unpaid") {
+    return;
+  }
+
+  if (!(order.status === "pending" && order.paymentStatus === "unpaid")) {
+    throw new AppError(409, "Only pending or failed unpaid orders can be paid/retried.");
+  }
+
+  // Pending/unpaid may still have an active gateway session (or an ambiguous init).
+  // Only allow a new attempt when the current tranId is safely known terminal.
+  const existingTerminal = await Payment.findOne({
+    tranId: order.tranId,
+    status: { $in: ["FAILED", "CANCELLED"] },
+  }).select("_id status");
+  if (existingTerminal) {
+    return;
+  }
+
+  // Use official SSLCommerz Transaction Query by tran_id (server-side, credentialed).
+  // Do not guess: if the gateway state is ambiguous/unreachable, block retry.
+  let data;
+  try {
+    data = await queryGatewayTransactionsByTranId(order.tranId);
+  } catch (err) {
+    // Ambiguous (network/gateway error): we cannot prove no active session exists.
+    if (err instanceof AppError && err.statusCode === 502) {
+      throw new AppError(409, "Current payment attempt cannot be verified as inactive. Please wait and try again.");
+    }
+    throw err;
+  }
+
+  if (String(data?.APIConnect || "").toUpperCase() !== "DONE") {
+    throw new AppError(409, "Current payment attempt cannot be verified as inactive. Please wait and try again.");
+  }
+
+  const matches = pickGatewayElementsForTranId(data, order.tranId);
+  if (matches.length === 0) {
+    // No transaction found for this tran_id: no active gateway session is known.
+    return;
+  }
+
+  const hasValid = matches.some((el) => {
+    const s = String(el?.status || "").trim().toUpperCase();
+    return s === "VALID" || s === "VALIDATED";
+  });
+  if (hasValid) {
+    throw new AppError(409, "A payment for this order is already validated. Please refresh order status.");
+  }
+
+  const hasPending = matches.some((el) => String(el?.status || "").trim().toUpperCase() === "PENDING");
+  if (hasPending) {
+    throw new AppError(409, "A payment attempt is already in progress. Please wait or complete it.");
+  }
+
+  const allTerminal = matches.every((el) => isTerminalGatewayStatus(el?.status));
+  if (!allTerminal) {
+    // Unknown/ambiguous gateway statuses: do not risk a second active session.
+    throw new AppError(409, "Current payment attempt state is ambiguous. Please wait and try again.");
+  }
+}
+
 export async function initiatePaymentForExistingOrder(authUser, orderId) {
   validateObjectId(orderId, "orderId");
   const order = await Order.findById(orderId);
@@ -711,10 +1033,75 @@ export async function initiatePaymentForExistingOrder(authUser, orderId) {
   if (!authUser?.email || order.buyerEmail !== authUser.email) {
     throw new AppError(403, "Forbidden: you do not own this order.");
   }
-  if (order.status !== "pending" || order.paymentStatus !== "unpaid") {
-    throw new AppError(409, "Only pending unpaid orders can be paid.");
+
+  const isRetryable =
+    (order.status === "pending" && order.paymentStatus === "unpaid") ||
+    (order.status === "failed" && order.paymentStatus === "unpaid");
+  if (!isRetryable) {
+    throw new AppError(409, "Only pending or failed unpaid orders can be paid/retried.");
   }
 
-  const payment = await initiateSslPaymentForOrder(order, authUser);
-  return { order, payment };
+  // Prevent creating a second active gateway session when the current attempt may still be active.
+  await assertCurrentAttemptSafeToReplace(order);
+
+  // Create a fresh attempt: new unique tranId and (for failed) restore to pending/unpaid.
+  // Atomic CAS prevents concurrent retries from overwriting each other's tranId.
+  let activeOrder = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const newTranId = generateTranId();
+    try {
+      activeOrder = await Order.findOneAndUpdate(
+        {
+          _id: order._id,
+          buyerEmail: order.buyerEmail,
+          tranId: order.tranId,
+          $or: [
+            { status: "pending", paymentStatus: "unpaid" },
+            { status: "failed", paymentStatus: "unpaid" },
+          ],
+        },
+        {
+          $set: {
+            tranId: newTranId,
+            status: "pending",
+            paymentStatus: "unpaid",
+          },
+        },
+        { new: true }
+      );
+      break;
+    } catch (error) {
+      // Extremely rare tranId collision on unique index: retry once with a new tranId.
+      if (error?.code === 11000 && error?.keyPattern?.tranId && attempt === 0) {
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  if (!activeOrder) {
+    throw new AppError(409, "This order cannot be retried right now. Please refresh and try again.");
+  }
+
+  // Initiate SSLCommerz for the new attempt.
+  // - Definite init failure (gateway rejected / pre-validation): revert order to previous
+  //   attempt so it remains retryable without ambiguity.
+  // - Ambiguous network/parse failure: keep pending/unpaid with new tranId; do NOT assume
+  //   no session was created. Future retries are blocked until gateway query proves terminal/absent.
+  try {
+    const payment = await initiateSslPaymentForOrder(activeOrder, authUser);
+    return { order: activeOrder, payment };
+  } catch (err) {
+    if (err?.gatewaySessionMayExist === true) {
+      throw err;
+    }
+    // Definite failure: no gateway session was created. Revert to previous state.
+    await Order.updateOne(
+      { _id: order._id, tranId: activeOrder.tranId, status: "pending", paymentStatus: "unpaid" },
+      { $set: { tranId: order.tranId, status: order.status, paymentStatus: order.paymentStatus } }
+    );
+    const reverted = await Order.findById(order._id);
+    err.order = reverted || order;
+    throw err;
+  }
 }
