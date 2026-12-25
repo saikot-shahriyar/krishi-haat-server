@@ -1,16 +1,18 @@
 import { Batch } from "../batch/batch.model.js";
 import { AppError } from "../../utils/AppError.js";
+import { getDhakaTodayDateString } from "../../utils/harvestDate.js";
 
 const DEFAULT_MODEL = "gemini-3.8-flash";
 const MAX_MESSAGE_LENGTH = 500;
 const MAX_BATCHES_IN_CONTEXT = 12;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX = 10;
+const GEMINI_TIMEOUT_MS = 30000;
 
 // Simple in-memory per-user rate limit (best-effort; protects against casual abuse).
-const rateBuckets = new Map();
+export const rateBuckets = new Map();
 
-function checkRateLimit(userKey) {
+export function checkRateLimit(userKey) {
   const key = userKey || "anonymous";
   const now = Date.now();
   const bucket = rateBuckets.get(key) || [];
@@ -22,13 +24,11 @@ function checkRateLimit(userKey) {
   recent.push(now);
   rateBuckets.set(key, recent);
 
-  // Opportunistic cleanup to prevent unbounded growth.
-  if (rateBuckets.size > 500) {
-    for (const [k, timestamps] of rateBuckets.entries()) {
-      const kept = timestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
-      if (kept.length === 0) rateBuckets.delete(k);
-      else rateBuckets.set(k, kept);
-    }
+  // Cleanup expired entries to prevent unbounded memory growth.
+  for (const [k, timestamps] of rateBuckets.entries()) {
+    const kept = timestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+    if (kept.length === 0) rateBuckets.delete(k);
+    else if (kept.length !== timestamps.length) rateBuckets.set(k, kept);
   }
 }
 
@@ -43,7 +43,13 @@ function getGeminiConfig() {
 
 function normalizeMessage(message) {
   if (typeof message !== "string") return "";
-  return message.trim().replace(/\s+/g, " ").slice(0, MAX_MESSAGE_LENGTH);
+  const normalized = message.trim().replace(/\s+/g, " ");
+  if (normalized.length > MAX_MESSAGE_LENGTH) {
+    throw new AppError(400, "Validation failed.", {
+      message: `Message must be at most ${MAX_MESSAGE_LENGTH} characters.`,
+    });
+  }
+  return normalized;
 }
 
 function formatBatchForContext(batch) {
@@ -66,14 +72,24 @@ function formatBatchForContext(batch) {
   };
 }
 
-async function getRelevantBatches(message) {
-  // Fetch open batches with available stock. We keep the query simple and bounded.
+function getDhakaTodayStartUtc() {
+  const todayDhaka = getDhakaTodayDateString();
+  return new Date(`${todayDhaka}T00:00:00.000Z`);
+}
+
+export async function getRelevantBatches(message) {
+  // Fetch open batches with available stock and non-expired harvest dates.
   // For relevance, prefer text match on crop/title; fall back to soonest harvest.
   const escaped = message.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const words = escaped.split(" ").filter((w) => w.length >= 3).slice(0, 5);
   const rx = words.length > 0 ? new RegExp(words.join("|"), "i") : null;
 
-  const baseFilter = { status: "open", availableKg: { $gt: 0 } };
+  const harvestDateFloor = getDhakaTodayStartUtc();
+  const baseFilter = {
+    status: "open",
+    availableKg: { $gt: 0 },
+    harvestDate: { $gte: harvestDateFloor },
+  };
   const filter = rx
     ? { ...baseFilter, $or: [{ title: rx }, { cropName: rx }, { category: rx }, { district: rx }, { description: rx }] }
     : baseFilter;
@@ -125,7 +141,7 @@ function buildUserPrompt(message, batches) {
 }
 
 async function callGemini({ apiKey, model, systemInstruction, userPrompt }) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
   const body = {
     systemInstruction: {
@@ -147,10 +163,17 @@ async function callGemini({ apiKey, model, systemInstruction, userPrompt }) {
   try {
     response = await fetch(endpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
     });
-  } catch {
+  } catch (error) {
+    if (error?.name === "TimeoutError") {
+      throw new AppError(504, "The AI service took too long to respond. Please try again.");
+    }
     throw new AppError(502, "Failed to connect to the AI service.");
   }
 
