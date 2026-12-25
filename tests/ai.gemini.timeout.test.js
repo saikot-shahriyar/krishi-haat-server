@@ -93,7 +93,7 @@ test('existing successful responses remain unchanged', async () => {
   const result = await askHarvestAssistant(uniqueUser('success'), { message: 'potato storage tips' });
 
   assert.equal(result.reply, 'Fresh advice');
-  assert.deepEqual(result.context, { batchesConsidered: 0, model: 'gemini-3.8-flash' });
+  assert.deepEqual(result.context, { batchesConsidered: 0, model: 'gemini-3.1-flash-lite' });
   assert.equal(capturedOptions.method, 'POST');
 });
 

@@ -2,7 +2,7 @@ import { Batch } from "../batch/batch.model.js";
 import { AppError } from "../../utils/AppError.js";
 import { getDhakaTodayDateString } from "../../utils/harvestDate.js";
 
-const DEFAULT_MODEL = "gemini-3.8-flash";
+const DEFAULT_MODEL = "gemini-3.1-flash-lite";
 const MAX_MESSAGE_LENGTH = 500;
 const MAX_BATCHES_IN_CONTEXT = 12;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -77,16 +77,6 @@ function getDhakaTodayStartUtc() {
   return new Date(`${todayDhaka}T00:00:00.000Z`);
 }
 
-function sanitizeErrorDetail(value) {
-  if (value == null) return undefined;
-  const text = typeof value === "string" ? value : JSON.stringify(value);
-  // Redact anything that looks like an API key or bearer/credential value.
-  return text
-    .replace(/AIza[0-9A-Za-z_\-]+/g, "[REDACTED_KEY]")
-    .replace(/(x-goog-api-key|authorization|bearer)\s*[:=]\s*[^\s,"]+/gi, "$1=[REDACTED]")
-    .slice(0, 500);
-}
-
 export async function getRelevantBatches(message) {
   // Fetch open batches with available stock and non-expired harvest dates.
   // For relevance, prefer text match on crop/title; fall back to soonest harvest.
@@ -104,24 +94,17 @@ export async function getRelevantBatches(message) {
     ? { ...baseFilter, $or: [{ title: rx }, { cropName: rx }, { category: rx }, { district: rx }, { description: rx }] }
     : baseFilter;
 
-  const dbStartedAt = Date.now();
   let batches = await Batch.find(filter)
     .select("title cropName category district harvestDate availableKg minOrderKg pricePerKg deliveryCharge farmName status description")
     .sort({ harvestDate: 1, createdAt: -1 })
     .limit(MAX_BATCHES_IN_CONTEXT);
-  let dbMs = Date.now() - dbStartedAt;
 
   // If keyword search returned nothing, fall back to general open batches.
   if (batches.length === 0 && rx) {
-    const fallbackStartedAt = Date.now();
     batches = await Batch.find(baseFilter)
       .select("title cropName category district harvestDate availableKg minOrderKg pricePerKg deliveryCharge farmName status description")
       .sort({ harvestDate: 1, createdAt: -1 })
       .limit(MAX_BATCHES_IN_CONTEXT);
-    dbMs += Date.now() - fallbackStartedAt;
-    console.info("[ai] batch query fallback used", { dbMs, batches: batches.length });
-  } else {
-    console.info("[ai] batch query complete", { dbMs, batches: batches.length, keywordSearch: Boolean(rx) });
   }
 
   return batches.map(formatBatchForContext);
@@ -176,7 +159,6 @@ async function callGemini({ apiKey, model, systemInstruction, userPrompt }) {
     },
   };
 
-  const geminiStartedAt = Date.now();
   let response;
   try {
     response = await fetch(endpoint, {
@@ -189,49 +171,23 @@ async function callGemini({ apiKey, model, systemInstruction, userPrompt }) {
       signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
     });
   } catch (error) {
-    const geminiMs = Date.now() - geminiStartedAt;
     const errorName = error?.name || "Error";
-    const errorCode = error?.cause?.code;
     const isTimeout = errorName === "TimeoutError" || errorName === "AbortError";
-    console.warn("[ai] gemini request failed before response", {
-      model,
-      geminiMs,
-      timeoutMs: GEMINI_TIMEOUT_MS,
-      errorName,
-      errorCode: typeof errorCode === "string" ? errorCode : undefined,
-      message: sanitizeErrorDetail(error?.message),
-    });
     if (isTimeout) {
       throw new AppError(504, "The AI service took too long to respond. Please try again.");
     }
     throw new AppError(502, "Failed to connect to the AI service.");
   }
 
-  const geminiMs = Date.now() - geminiStartedAt;
-
   let data;
   try {
     data = await response.json();
   } catch {
-    console.warn("[ai] gemini returned non-JSON response", {
-      model,
-      geminiMs,
-      status: response.status,
-    });
     throw new AppError(502, "AI service returned an invalid response.");
   }
 
   if (!response.ok) {
     const status = response.status;
-    const apiMessage = data?.error?.message;
-    const apiStatus = data?.error?.status;
-    console.warn("[ai] gemini request error response", {
-      model,
-      geminiMs,
-      status,
-      apiStatus: typeof apiStatus === "string" ? apiStatus : undefined,
-      message: sanitizeErrorDetail(apiMessage),
-    });
     if (status === 400) {
       throw new AppError(502, "AI service rejected the request.");
     }
@@ -252,14 +208,6 @@ async function callGemini({ apiKey, model, systemInstruction, userPrompt }) {
     ?.map((part) => (typeof part?.text === "string" ? part.text : ""))
     .join("")
     .trim();
-
-  console.info("[ai] gemini request complete", {
-    model,
-    geminiMs,
-    status: response.status,
-    finishReason: candidate?.finishReason,
-    promptBlockReason: data?.promptFeedback?.blockReason,
-  });
 
   if (!text) {
     const finishReason = candidate?.finishReason;

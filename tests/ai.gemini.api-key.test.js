@@ -68,7 +68,7 @@ test('sends API key via x-goog-api-key header and not in URL', async () => {
   // Endpoint shape preserved (model in path, generateContent action).
   assert.equal(
     capturedUrl,
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent'
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent'
   );
 });
 
