@@ -1,6 +1,5 @@
 import "dotenv/config";
 import express from "express";
-import cors from "cors";
 import mongoose from "mongoose";
 import { toNodeHandler } from "better-auth/node";
 import { connectDB } from "./config/db.js";
@@ -15,6 +14,7 @@ import paymentRouter from "./modules/payment/payment.route.js";
 import aiRouter from "./modules/ai/ai.route.js";
 import { notFound } from "./middlewares/notFound.js";
 import { errorHandler } from "./middlewares/errorHandler.js";
+import { createCorsMiddleware } from "./middlewares/cors.js";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -74,20 +74,7 @@ function getTrustedOrigins() {
 
 const trustedOrigins = getTrustedOrigins();
 
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      // Allow non-browser clients (no Origin header) and configured trusted origins.
-      if (!origin || trustedOrigins.length === 0 || trustedOrigins.includes(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error("CORS origin not allowed."));
-    },
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-  }),
-);
+app.use(createCorsMiddleware(trustedOrigins));
 
 // Better Auth handler must be mounted before express.json().
 app.all("/api/auth/*splat", (req, res, next) => {
